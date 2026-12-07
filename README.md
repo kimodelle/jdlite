@@ -366,7 +366,7 @@ become unverified on the next start instead of staying silently accepted.
 ## Tests
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 269 tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 270 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 

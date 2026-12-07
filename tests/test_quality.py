@@ -322,11 +322,27 @@ class QualityDialogChoiceTest(unittest.TestCase):
         self.assertTrue(self.grabber.set_quality(self.link.uid, None))
         self.assertEqual(self.link.name, "Clip.webm")
 
-    def test_old_auto_suffix_is_replaced_by_a_pick(self):
+    def test_legacy_auto_name_recovers_its_source_name(self):
         self.link.name = "Clip.auto"
+        self.link.meta["quality"] = {
+            "format": "137+ba[ext=m4a]/ba/137", "container": "auto",
+            "ext": "", "label": "1080p · source", "was": "Clip.webm",
+            "video_id": "137", "audio": "best-m4a"}
         choice = self._choose("mp4")
         self.assertTrue(self.grabber.set_quality(self.link.uid, choice))
         self.assertEqual(self.link.name, "Clip.mp4")
+        self.assertTrue(self.grabber.set_quality(self.link.uid, None))
+        self.assertEqual(self.link.name, "Clip.webm")
+
+    def test_user_rename_survives_source_and_clear(self):
+        choice = self._choose("mp4")
+        self.assertTrue(self.grabber.set_quality(self.link.uid, choice))
+        self.link.name = "MyClip.mp4"
+        source = self._choose("auto")
+        self.assertTrue(self.grabber.set_quality(self.link.uid, source))
+        self.assertEqual(self.link.name, "MyClip.mp4")
+        self.assertTrue(self.grabber.set_quality(self.link.uid, None))
+        self.assertEqual(self.link.name, "MyClip.mp4")
 
 
 class ManagerQualityTest(unittest.TestCase):
