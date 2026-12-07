@@ -1,0 +1,832 @@
+"""Tests for the LinkGrabber workflow additions.
+
+Covers the pure Packagizer rule engine, grabbed-link rename/folder/merge
+operations, and the hand-off into the download manager.
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
+_TMP = Path(tempfile.mkdtemp(prefix="jdlite-grabber-feature-tests-"))
+os.environ.setdefault("XDG_CONFIG_HOME", str(_TMP / "config"))
+os.environ.setdefault("XDG_CACHE_HOME", str(_TMP / "cache"))
+os.environ.setdefault("XDG_DATA_HOME", str(_TMP / "data"))
+
+from PyQt6.QtWidgets import QApplication, QDialog  # noqa: E402
+
+from jdlite.accounts import AccountStore  # noqa: E402
+from jdlite.config import Settings  # noqa: E402
+from jdlite.extractor import Candidate  # noqa: E402
+from jdlite.grabber import GrabLink, GrabPackage, LinkGrabber  # noqa: E402
+from jdlite.linkfilter import GrabFilter  # noqa: E402
+from jdlite.manager import DownloadManager  # noqa: E402
+from jdlite.models import State  # noqa: E402
+from jdlite.packagizer import PackagizerRule, prepare_package  # noqa: E402
+from jdlite.scheduler import Scheduler, ScheduleStore  # noqa: E402
+from jdlite.stats import StatsTracker  # noqa: E402
+from jdlite.theme import apply_theme  # noqa: E402
+from jdlite.ui.grabbview import LinkGrabberPanel  # noqa: E402
+from jdlite.ui.mainwindow import MainWindow  # noqa: E402
+from jdlite.ytdlp_artifacts import completed_streams  # noqa: E402
+
+
+class PackagizerTest(unittest.TestCase):
+    def test_rename_package_folder_and_comment(self):
+        prepared = prepare_package(
+            [{
+                "enabled": True,
+                "name": "Rename release",
+                "url_pattern": r"/files/",
+                "filename_pattern": r"^(.+)\.zip$",
+                "rename": r"\1-archive.zip",
+                "package_name": "Archive",
+                "folder": "Archive/2026",
+                "comment": "matched release",
+            }],
+            "Original",
+            "",
+            "",
+            [{"url": "https://example.com/files/release.zip", "name": "release.zip"}],
+        )
+        self.assertEqual(prepared.name, "Archive")
+        self.assertEqual(prepared.folder, "Archive/2026")
+        self.assertEqual(prepared.comment, "matched release")
+        self.assertEqual(prepared.items[0].name, "release-archive.zip")
+
+    def test_stop_after_rule_skips_later_rules(self):
+        prepared = prepare_package(
+            [
+                {"enabled": True, "filename_pattern": "^a", "rename": "b", "stop": True},
+                {"enabled": True, "filename_pattern": "b", "rename": "c"},
+            ],
+            "Package", "", "",
+            [{"url": "https://example.com/a.bin", "name": "a.bin"}],
+        )
+        self.assertEqual(prepared.items[0].name, "b.bin")
+
+    def test_disabled_and_invalid_rules_are_inert(self):
+        with self.assertLogs("jdlite.packagizer", level="WARNING"):
+            prepared = prepare_package(
+                [
+                    {"enabled": False, "filename_pattern": "^a", "rename": "b"},
+                    {"enabled": True, "url_pattern": "[", "package_name": "Broken"},
+                    {"enabled": True, "package_name": "Too broad"},
+                ],
+                "Package", "", "",
+                [{"url": "https://example.com/a.bin", "name": "a.bin"}],
+            )
+        self.assertEqual(prepared.name, "Package")
+        self.assertEqual(prepared.items[0].name, "a.bin")
+
+    def test_first_package_action_wins_but_renames_chain(self):
+        prepared = prepare_package(
+            [
+                {"enabled": True, "url_pattern": "example", "filename_pattern": "^a",
+                 "rename": "b", "package_name": "First", "comment": "one"},
+                {"enabled": True, "url_pattern": "example", "filename_pattern": "^b",
+                 "rename": "c", "package_name": "Second", "comment": "two"},
+            ],
+            "Original", "", "initial",
+            [{"url": "https://example.com/a.bin", "name": "a.bin"}],
+        )
+        self.assertEqual(prepared.name, "First")
+        self.assertEqual(prepared.comment, "initial  one  two")
+        self.assertEqual(prepared.items[0].name, "c.bin")
+
+    def test_rule_roundtrip_and_settings_lists(self):
+        rule = PackagizerRule(name="test", url_pattern="example", stop=True)
+        self.assertEqual(PackagizerRule.from_dict(rule.to_dict()), rule)
+        settings = Settings.from_dict({
+            "packagizer_rules": [rule.to_dict(), "not a rule"],
+            "grabber_views": [{"name": "PDFs", "pattern": r"[.]pdf$", "regex": True}],
+            "grabber_filters": [{"name": "No text", "pattern": "txt",
+                                "regex": False, "enabled": True}],
+        })
+        self.assertEqual(len(settings.packagizer_rules), 1)
+        self.assertEqual(settings.grabber_views[0]["name"], "PDFs")
+        self.assertEqual(settings.grabber_filters[0]["name"], "No text")
+        self.assertTrue(GrabFilter.from_dict(settings.grabber_filters[0]).matches(["a.txt"]))
+
+
+class GrabberFeaturesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_merge_refuses_folder_conflict_and_dedupes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grabber = LinkGrabber(Settings(download_dir=tmp),
+                                  AccountStore(Path(tmp) / "accounts.json"))
+            try:
+                first = GrabPackage(
+                    key="first", name="Same", folder="/tmp/shared",
+                    links=[GrabLink(url="https://example.com/a", name="a.bin")],
+                )
+                second = GrabPackage(
+                    key="second", name="Same", folder="/tmp/second",
+                    links=[
+                        GrabLink(url="https://example.com/a", name="duplicate.bin"),
+                        GrabLink(url="https://example.com/b", name="b.bin"),
+                    ],
+                )
+                grabber.packages = [first, second]
+                grabber._by_key = {"first": first, "second": second}
+                self.assertEqual(grabber.merge_packages(["first", "second"]), 0)
+                self.assertIn("different download folders", grabber.last_merge_error)
+                self.assertEqual(grabber.packages, [first, second])
+                self.assertEqual(len(first.links), 1)
+
+                second.folder = "/tmp/shared"
+                self.assertEqual(grabber.merge_packages(["first", "second"]), 1)
+                self.assertEqual(grabber.last_merge_error, "")
+                self.assertEqual(grabber.packages, [first])
+                self.assertEqual([link.name for link in first.links], ["a.bin", "b.bin"])
+                self.assertEqual(first.folder, "/tmp/shared")
+                self.assertNotIn("second", grabber._by_key)
+            finally:
+                grabber.stop()
+
+    def test_packagizer_dialog_rejects_unresolvable_folder(self):
+        from jdlite.ui.packagizer_dialog import RuleEditDialog
+
+        dialog = RuleEditDialog(PackagizerRule(name="bad folder",
+                                               url_pattern="example"))
+        try:
+            dialog.folder.setText("~nosuchuser/../../escape")
+            with mock.patch("jdlite.ui.packagizer_dialog.QMessageBox.warning") as warning:
+                dialog.accept()
+            warning.assert_called_once()
+            self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        finally:
+            dialog.deleteLater()
+
+    def test_rename_and_package_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grabber = LinkGrabber(Settings(download_dir=tmp),
+                                  AccountStore(Path(tmp) / "accounts.json"))
+            try:
+                link = GrabLink(url="https://example.com/a.bin", name="a.bin")
+                package = GrabPackage(key="pkg", name="Package", links=[link])
+                grabber.packages = [package]
+                grabber._by_key = {"pkg": package}
+                self.assertTrue(grabber.rename_link(link.uid, "renamed.bin"))
+                self.assertEqual(link.name, "renamed.bin")
+                self.assertEqual(grabber.set_package_folder(["pkg"], "/tmp/elsewhere"), 1)
+                self.assertEqual(package.folder, "/tmp/elsewhere")
+                self.assertEqual(grabber.set_package_folder(["pkg"], ""), 1)
+                self.assertEqual(package.folder, "")
+            finally:
+                grabber.stop()
+
+
+class LinkGrabberViewTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_saved_view_regex_and_hide_inversion(self):
+        colors = apply_theme(self.app, "dark")
+        panel = LinkGrabberPanel(colors)
+        try:
+            package = GrabPackage(
+                key="pkg", name="Pkg",
+                links=[
+                    GrabLink(url="https://example.com/a.pdf", name="a.pdf"),
+                    GrabLink(url="https://example.com/b.txt", name="b.txt"),
+                ],
+            )
+            panel.rebuild([package])
+            panel.set_views([{"name": "PDFs", "pattern": r"[.]pdf$", "regex": True}])
+            panel.view_box.setCurrentIndex(1)
+            self.assertEqual(panel.filter.text(), r"[.]pdf$")
+            self.assertTrue(panel.regex.isChecked())
+            row = panel.tree.topLevelItem(0)
+            children = {row.child(i).text(0): row.child(i)
+                        for i in range(row.childCount())}
+            self.assertFalse(children["a.pdf"].isHidden())
+            self.assertTrue(children["b.txt"].isHidden())
+
+            panel.hide_matches.setChecked(True)
+            self.assertTrue(children["a.pdf"].isHidden())
+            self.assertFalse(children["b.txt"].isHidden())
+
+            panel.hide_matches.setChecked(False)
+            panel.filter.setText("Pkg")
+            panel.hide_matches.setChecked(True)
+            self.assertTrue(row.isHidden())
+            self.assertTrue(children["a.pdf"].isHidden())
+            self.assertTrue(children["b.txt"].isHidden())
+
+            panel.view_box.setCurrentIndex(0)
+            self.assertEqual(panel.filter.text(), "")
+            self.assertFalse(row.isHidden())
+            self.assertFalse(children["a.pdf"].isHidden())
+            self.assertFalse(children["b.txt"].isHidden())
+        finally:
+            panel.deleteLater()
+
+
+class LinkGrabberFilterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_permanent_filter_and_restore(self):
+        colors = apply_theme(self.app, "dark")
+        panel = LinkGrabberPanel(colors)
+        try:
+            pdf = GrabLink(url="https://example.com/a.pdf", name="a.pdf")
+            text = GrabLink(url="https://example.com/b.txt", name="b.txt")
+            package = GrabPackage(key="pkg", name="Pkg", links=[pdf, text])
+            panel.rebuild([package])
+            panel.set_filters([{"name": "No text", "pattern": r"[.]txt$",
+                                "regex": True, "enabled": True}])
+            row = panel.tree.topLevelItem(0)
+            children = {row.child(i).text(0): row.child(i)
+                        for i in range(row.childCount())}
+            self.assertFalse(children["a.pdf"].isHidden())
+            self.assertTrue(children["b.txt"].isHidden())
+            self.assertIn("Show filtered (1)", panel.show_filtered.text())
+            self.assertEqual(panel.filtered_uids(), {text.uid})
+            self.assertEqual(panel.visible_uids(), {pdf.uid})
+
+            panel.show_filtered.setChecked(True)
+            self.assertFalse(children["a.pdf"].isHidden())
+            self.assertFalse(children["b.txt"].isHidden())
+            self.assertEqual(panel.visible_uids(), {pdf.uid, text.uid})
+            self.assertEqual(panel.movable_uids({pdf.uid, text.uid}), {pdf.uid, text.uid})
+            self.assertEqual(
+                panel.movable_uids({pdf.uid, text.uid}, include_manual_filtered=False),
+                {pdf.uid})
+
+            panel.show_filtered.setChecked(False)
+            self.assertTrue(children["b.txt"].isHidden())
+            self.assertEqual(panel.visible_uids(), {pdf.uid})
+
+            panel.show_filtered.setChecked(True)
+            panel.set_filters([])
+            self.assertFalse(panel.show_filtered.isChecked())
+            self.assertFalse(panel.show_filtered.isEnabled())
+            self.assertFalse(children["b.txt"].isHidden())
+        finally:
+            panel.deleteLater()
+
+
+class LinkGrabberAutoMoveFilterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_auto_move_ignores_show_filtered_toggle(self):
+        colors = apply_theme(self.app, "dark")
+        panel = LinkGrabberPanel(colors)
+        try:
+            pdf = GrabLink(url="https://example.com/a.pdf", name="a.pdf")
+            text = GrabLink(url="https://example.com/b.txt", name="b.txt")
+            panel.rebuild([GrabPackage(key="pkg", name="Pkg", links=[pdf, text])])
+            panel.set_filters([{"name": "No text", "pattern": r"[.]txt$",
+                                "regex": True, "enabled": True}])
+            panel.show_filtered.setChecked(True)
+            self.assertEqual(panel.movable_uids({pdf.uid, text.uid}), {pdf.uid, text.uid})
+            self.assertEqual(
+                panel.movable_uids({pdf.uid, text.uid}, include_manual_filtered=False),
+                {pdf.uid})
+        finally:
+            panel.deleteLater()
+
+
+class ManagerFeatureTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _manager(self, tmp: str, settings: Settings | None = None) -> DownloadManager:
+        settings = settings or Settings(download_dir=tmp)
+        return DownloadManager(
+            settings, AccountStore(Path(tmp) / "accounts.json"), StatsTracker(),
+        )
+
+    def test_packagizer_applied_when_moving_to_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(download_dir=tmp)
+            settings.packagizer_rules = [{
+                "enabled": True,
+                "name": "Archive rule",
+                "url_pattern": r"/files/",
+                "filename_pattern": r"^(.+)\.bin$",
+                "rename": r"\1-renamed.bin",
+                "package_name": "Archive",
+                "folder": "Archive/2026",
+                "comment": "from rule",
+            }]
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp, settings)
+                try:
+                    package, added, uids = manager.add_from_grab(
+                        "Original",
+                        [{"url": "https://example.com/files/a.bin", "name": "a.bin",
+                          "host": "example.com"}],
+                    )
+                    self.assertEqual(added, 1)
+                    self.assertEqual(package.name, "Archive")
+                    self.assertEqual(package.folder, "Archive/2026")
+                    self.assertEqual(package.comment, "from rule")
+                    link = manager.lookup(uids[0])[1]
+                    self.assertEqual(link.name, "a-renamed.bin")
+                    self.assertEqual(Path(link.path),
+                                     Path(tmp) / "Archive" / "2026" / "a-renamed.bin")
+                finally:
+                    manager.shutdown()
+
+    def test_rename_queued_link_moves_its_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+                    link = manager.add_link(package, url="https://example.com/old.bin",
+                                            name="old.bin")
+                    old_path = link.path
+                    self.assertTrue(manager.rename_link(link.uid, "new.bin"))
+                    self.assertEqual(link.name, "new.bin")
+                    self.assertEqual(Path(link.path), Path(tmp) / "Pkg" / "new.bin")
+                    self.assertNotIn(old_path, manager._taken_paths)
+
+                    link.state = State.ACTIVE
+                    self.assertFalse(manager.rename_link(link.uid, "later.bin"))
+                finally:
+                    manager.shutdown()
+
+    def test_same_name_different_folders_stay_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    first, _, first_uids = manager.add_from_grab(
+                        "Same", [{"url": "https://example.com/a.bin", "name": "a.bin"}],
+                        folder="A")
+                    second, _, second_uids = manager.add_from_grab(
+                        "Same", [{"url": "https://example.com/b.bin", "name": "b.bin"}],
+                        folder="B")
+                    self.assertIsNot(first, second)
+                    self.assertEqual(len(manager.packages), 2)
+                    self.assertEqual(Path(manager.lookup(first_uids[0])[1].path),
+                                     Path(tmp) / "A" / "a.bin")
+                    self.assertEqual(Path(manager.lookup(second_uids[0])[1].path),
+                                     Path(tmp) / "B" / "b.bin")
+                finally:
+                    manager.shutdown()
+
+    def test_relative_folder_traversal_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    with self.assertLogs("jdlite.manager", level="WARNING"):
+                        package, _, uids = manager.add_from_grab(
+                            "Pkg", [{"url": "https://example.com/a.bin", "name": "a.bin"}],
+                            folder="../escape")
+                        expanded, _, expanded_uids = manager.add_from_grab(
+                            "Pkg2", [{"url": "https://example.com/b.bin", "name": "b.bin"}],
+                            folder="~/../../escape")
+                    self.assertEqual(package.folder, "")
+                    self.assertEqual(expanded.folder, "")
+                    self.assertEqual(Path(manager.lookup(uids[0])[1].path),
+                                     Path(tmp) / "Pkg" / "a.bin")
+                    self.assertEqual(Path(manager.lookup(expanded_uids[0])[1].path),
+                                     Path(tmp) / "Pkg2" / "b.bin")
+                finally:
+                    manager.shutdown()
+
+    def test_folder_normalization_rejects_every_traversal_form(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    variants = [
+                        "../escape",
+                        "nested/../../escape",
+                        "..",
+                        "a/..",
+                        "~/../../escape",
+                        "~/../escape",
+                        "~nosuchuser/../../escape",
+                        str(Path(tmp) / "absolute" / ".." / "escape"),
+                    ]
+                    with self.assertLogs("jdlite.manager", level="WARNING"):
+                        for index, folder in enumerate(variants):
+                            package = manager.add_package(f"Reject{index}", folder=folder)
+                            self.assertEqual(package.folder, "", folder)
+                            link = manager.add_link(
+                                package, url=f"https://example.com/reject{index}.bin",
+                                name=f"reject{index}.bin")
+                            self.assertEqual(Path(link.path).parent,
+                                             Path(tmp) / f"Reject{index}", folder)
+
+                    absolute = Path(tmp) / "absolute" / "nested"
+                    package = manager.add_package("Absolute", folder=str(absolute))
+                    self.assertEqual(package.folder, str(absolute))
+                    link = manager.add_link(
+                        package, url="https://example.com/absolute.bin", name="absolute.bin")
+                    self.assertEqual(Path(link.path), absolute / "absolute.bin")
+
+                    package = manager.add_package("Relative", folder="nested/2026")
+                    link = manager.add_link(
+                        package, url="https://example.com/relative.bin", name="relative.bin")
+                    self.assertEqual(Path(link.path),
+                                     Path(tmp) / "nested" / "2026" / "relative.bin")
+                finally:
+                    manager.shutdown()
+
+    def test_rename_ytdlp_sidecar_variants_and_clean_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+
+                    def sidecar_for(base: Path, kind: str) -> Path:
+                        if kind == "format-part":
+                            name = (base.stem + ".f137" + base.suffix + ".part"
+                                    if base.suffix else base.name + ".f137.mp4.part")
+                        elif kind == "format-ytdl":
+                            name = (base.stem + ".f137" + base.suffix + ".ytdl"
+                                    if base.suffix else base.name + ".f137.mp4.ytdl")
+                        elif kind == "direct-part":
+                            name = base.name + ".part"
+                        elif kind == "direct-ytdl":
+                            name = base.name + ".ytdl"
+                        elif kind == "completed-format":
+                            name = base.stem + ".f137" + (base.suffix or ".mp4")
+                        elif kind == "completed-hls":
+                            name = base.stem + ".fhls-720p" + (base.suffix or ".mp4")
+                        elif kind == "completed-suffixed":
+                            name = base.stem + ".f137-0" + (base.suffix or ".mp4")
+                        else:
+                            name = base.name + ".part.json"
+                        return base.with_name(name)
+
+                    cases = [
+                        ("movie.mp4", "format-part"),
+                        ("movie.mp4", "format-ytdl"),
+                        ("movie.mp4", "direct-part"),
+                        ("movie.mp4", "direct-ytdl"),
+                        ("movie.mp4", "part-json"),
+                        ("video", "format-part"),
+                        ("video", "direct-ytdl"),
+                        ("movie.mp4", "completed-format"),
+                        ("video", "completed-format"),
+                        ("movie.mp4", "completed-hls"),
+                        ("movie.mp4", "completed-suffixed"),
+                    ]
+                    for index, (name, kind) in enumerate(cases):
+                        link = manager.add_link(
+                            package, url=f"https://example.com/sidecar{index}",
+                            name=name, engine="ytdlp")
+                        sidecar = sidecar_for(Path(link.path), kind)
+                        sidecar.parent.mkdir(parents=True, exist_ok=True)
+                        sidecar.write_bytes(b"partial")
+                        link.state = State.FAILED
+                        with self.subTest(name=name, kind=kind):
+                            self.assertFalse(manager.rename_link(
+                                link.uid, f"renamed{index}.mp4"))
+                            self.assertEqual(link.name, name)
+                            self.assertTrue(sidecar.exists())
+                            manager.remove_links([link.uid], delete_files=True)
+                            self.assertFalse(sidecar.exists())
+
+                    multi = manager.add_link(
+                        package, url="https://example.com/multi",
+                        name="multi.mp4", engine="ytdlp")
+                    base = Path(multi.path)
+                    completed = [
+                        base.with_name(base.stem + ".f137.mp4"),
+                        base.with_name(base.stem + ".f140.m4a"),
+                    ]
+                    for path in completed:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(b"format")
+                    multi.state = State.FAILED
+                    self.assertFalse(manager.rename_link(multi.uid, "multi-renamed.mp4"))
+                    self.assertEqual(multi.name, "multi.mp4")
+                    manager.remove_links([multi.uid], delete_files=True)
+                    self.assertFalse(any(path.exists() for path in completed))
+
+                    clean = manager.add_link(
+                        package, url="https://example.com/clean",
+                        name="clean.mp4", engine="ytdlp")
+                    old_path = clean.path
+                    self.assertTrue(manager.rename_link(clean.uid, "clean-renamed.mp4"))
+                    self.assertEqual(clean.name, "clean-renamed.mp4")
+                    self.assertEqual(Path(clean.path),
+                                     Path(tmp) / "Pkg" / "clean-renamed.mp4")
+                    self.assertNotIn(old_path, manager._taken_paths)
+                finally:
+                    manager.shutdown()
+
+    def _assert_completed_stream_guard(self, artifact_name: str) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+                    link = manager.add_link(
+                        package, url="https://example.com/format",
+                        name="movie.mp4", engine="ytdlp")
+                    base = Path(link.path)
+                    artifact = base.with_name(artifact_name)
+                    artifact.parent.mkdir(parents=True, exist_ok=True)
+                    artifact.write_bytes(b"completed format")
+                    link.state = State.FAILED
+                    self.assertFalse(manager.rename_link(link.uid, "renamed.mp4"))
+                    self.assertEqual(link.name, "movie.mp4")
+                    self.assertTrue(artifact.exists())
+                    self.assertFalse(base.with_name("renamed.mp4").exists())
+                    manager.remove_links([link.uid], delete_files=True)
+                    self.assertFalse(artifact.exists())
+                finally:
+                    manager.shutdown()
+
+    def test_rename_refuses_hls_completed_stream_and_delete_removes_it(self):
+        self._assert_completed_stream_guard("movie.fhls-720p.mp4")
+
+    def test_rename_refuses_ambiguous_numeric_completed_stream_and_delete_removes_it(self):
+        self._assert_completed_stream_guard("movie.f137-0.mp4")
+
+    def test_completed_stream_predicate_covers_documented_families(self):
+        valid = [
+            "movie.f137.mp4",
+            "movie.f137-0.m4a",
+            "movie.fhls-720p.mp4",
+            "movie.fhls-1080p60.mp4",
+            "movie.fdash-video.m4a",
+            "movie.fhttp-720p.mp4",
+            "movie.fhttps-1080p.mp4",
+            "movie.fm3u8-720p.mp4",
+            "movie.fmp4-720p.mp4",
+            "movie.fwebm-720p.webm",
+        ]
+        invalid = [
+            "movie.mp4",
+            "movie.final.mp4",
+            "movie.fhls-notes.mp4",
+            "movie.f137x.mp4",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in valid + invalid:
+                (root / name).write_bytes(b"fixture")
+            found = {path.name for path in completed_streams(root / "movie.mp4")}
+            self.assertEqual(found, set(valid))
+
+            for name in ("report.mp4", "report.final.mp4", "report.fhls-notes.mp4"):
+                (root / name).write_bytes(b"fixture")
+            self.assertEqual(completed_streams(root / "report.mp4"), [])
+
+    def test_ordinary_similar_files_remain_renamable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+                    report = manager.add_link(
+                        package, url="https://example.com/report",
+                        name="report.mp4", engine="ytdlp")
+                    report_base = Path(report.path)
+                    ordinary = report_base.with_name("report.final.mp4")
+                    ordinary.parent.mkdir(parents=True, exist_ok=True)
+                    ordinary.write_bytes(b"ordinary file")
+                    self.assertTrue(manager.rename_link(report.uid, "report-renamed.mp4"))
+                    self.assertEqual(report.name, "report-renamed.mp4")
+                    self.assertTrue(ordinary.exists())
+
+                    movie = manager.add_link(
+                        package, url="https://example.com/movie",
+                        name="movie.mp4", engine="ytdlp")
+                    movie_path = Path(movie.path)
+                    movie_path.parent.mkdir(parents=True, exist_ok=True)
+                    movie_path.write_bytes(b"ordinary file")
+                    self.assertTrue(manager.rename_link(movie.uid, "movie-renamed.mp4"))
+                    self.assertEqual(movie.name, "movie-renamed.mp4")
+                    self.assertTrue(movie_path.exists())
+                finally:
+                    manager.shutdown()
+
+    def test_rename_refuses_format_specific_ytdlp_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+                    link = manager.add_link(package, url="https://example.com/movie",
+                                            name="movie.mp4", engine="ytdlp")
+                    base = Path(link.path)
+                    sidecar = base.with_name(base.stem + ".f137" + base.suffix + ".part")
+                    sidecar.parent.mkdir(parents=True, exist_ok=True)
+                    sidecar.write_bytes(b"partial")
+                    link.state = State.FAILED
+                    self.assertFalse(manager.rename_link(link.uid, "renamed.mp4"))
+                    self.assertEqual(link.name, "movie.mp4")
+                    manager.remove_links([link.uid], delete_files=True)
+                    self.assertFalse(sidecar.exists())
+                finally:
+                    manager.shutdown()
+
+    def test_rename_refuses_ytdlp_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+                    link = manager.add_link(package, url="https://example.com/video",
+                                            name="video", engine="ytdlp")
+                    sidecar = Path(link.path + ".mp4.part")
+                    sidecar.parent.mkdir(parents=True, exist_ok=True)
+                    sidecar.write_bytes(b"partial")
+                    link.state = State.FAILED
+                    self.assertFalse(manager.rename_link(link.uid, "renamed"))
+                    self.assertEqual(link.name, "video")
+                finally:
+                    manager.shutdown()
+
+
+class WindowFeatureIntegrationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    @contextmanager
+    def _window(self, tmp: str, settings: Settings | None = None):
+        settings = settings or Settings(download_dir=tmp)
+        settings.tray_enabled = False
+        settings.clipboard_monitor = False
+        settings.notify = False
+        settings.clipboard_auto_start = False
+        settings.auto_start = False
+        colors = apply_theme(self.app, "dark")
+        with mock.patch.object(DownloadManager, "_store_path",
+                               return_value=Path(tmp) / "downloads.json"), \
+                mock.patch("jdlite.ui.mainwindow.save_settings"):
+            manager = DownloadManager(
+                settings, AccountStore(Path(tmp) / "accounts.json"), StatsTracker())
+            grabber = LinkGrabber(settings, AccountStore(Path(tmp) / "accounts.json"))
+            scheduler = Scheduler(ScheduleStore(Path(tmp) / "schedule.json"))
+            window = MainWindow(settings, AccountStore(Path(tmp) / "accounts.json"),
+                                StatsTracker(), manager, grabber, scheduler, colors)
+            try:
+                yield window, manager, grabber
+            finally:
+                window._really_quit = True
+                window.close()
+                window._ui_timer.stop()
+                manager.shutdown()
+                grabber.stop()
+                scheduler._timer.stop()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_auto_move_from_finished_clipboard_analysis_respects_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                window.settings.clipboard_auto_start = True
+                panel = window.grabber_page
+                panel.set_filters([{"name": "No text", "pattern": r"[.]txt$",
+                                    "regex": True, "enabled": True}])
+
+                grabber._run += 1
+                run = grabber._run
+                grabber._busy = True
+                grabber._events.put(("link", {
+                    "run": run, "key": "clip",
+                    "candidate": Candidate.make("https://example.com/a.pdf"),
+                }))
+                grabber._events.put(("link", {
+                    "run": run, "key": "clip",
+                    "candidate": Candidate.make("https://example.com/b.txt"),
+                }))
+                grabber._drain()
+                self.assertTrue(panel.show_filtered.isEnabled())
+                panel.show_filtered.setChecked(True)
+                grabber._events.put(("done", {"run": run, "text": ""}))
+                grabber._drain()
+
+                moved = {link.name for _package, link in manager.iter_links()}
+                remaining = {link.name for package in grabber.packages
+                             for link in package.links}
+                self.assertEqual(moved, {"a.pdf"})
+                self.assertEqual(remaining, {"b.txt"})
+
+                # A manual move may use Show filtered; the automatic move above
+                # must still have withheld the filtered link.
+                window._move_grabbed()
+                moved = {link.name for _package, link in manager.iter_links()}
+                self.assertEqual(moved, {"a.pdf", "b.txt"})
+
+    def test_packagizer_applies_at_window_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(download_dir=tmp)
+            settings.packagizer_rules = [{
+                "enabled": True,
+                "name": "Archive rule",
+                "filename_pattern": r"^release\.bin$",
+                "rename": "release-renamed.bin",
+                "package_name": "Archive",
+                "folder": "Archive/2026",
+                "comment": "from rule",
+            }]
+            with self._window(tmp, settings) as (window, manager, grabber):
+                link = GrabLink(url="https://example.com/release.bin", name="release.bin")
+                package = GrabPackage(key="archive", name="Original", links=[link])
+                grabber.packages = [package]
+                grabber._by_key = {"archive": package}
+                window.grabber_page.rebuild([package])
+
+                window._move_grabbed({link.uid})
+                downloads = list(manager.iter_links())
+                self.assertEqual(len(downloads), 1)
+                moved_package, moved_link = downloads[0]
+                self.assertEqual(moved_package.name, "Archive")
+                self.assertEqual(moved_package.folder, "Archive/2026")
+                self.assertEqual(moved_package.comment, "from rule")
+                self.assertEqual(moved_link.name, "release-renamed.bin")
+                self.assertEqual(Path(moved_link.path),
+                                 Path(tmp) / "Archive" / "2026" / "release-renamed.bin")
+                self.assertEqual(grabber.packages, [])
+
+    def test_merge_folder_conflict_warns_and_keeps_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                first = GrabPackage(
+                    key="first", name="Same", folder="A",
+                    links=[GrabLink(url="https://example.com/a.bin", name="a.bin")],
+                )
+                second = GrabPackage(
+                    key="second", name="Same", folder="B",
+                    links=[GrabLink(url="https://example.com/b.bin", name="b.bin")],
+                )
+                grabber.packages = [first, second]
+                grabber._by_key = {"first": first, "second": second}
+                window.grabber_page.rebuild([first, second])
+
+                with mock.patch("jdlite.ui.mainwindow.QMessageBox.warning") as warning:
+                    window._merge_grab_packages(["first", "second"])
+                warning.assert_called_once()
+                self.assertIn("different download folders", warning.call_args.args[2])
+                self.assertEqual(grabber.packages, [first, second])
+                self.assertEqual(len(first.links), 1)
+                self.assertEqual(len(second.links), 1)
+
+                window._move_grabbed({first.links[0].uid})
+                window._move_grabbed({second.links[0].uid})
+                paths = {link.name: Path(link.path)
+                         for _package, link in manager.iter_links()}
+                self.assertEqual(paths["a.bin"], Path(tmp) / "A" / "a.bin")
+                self.assertEqual(paths["b.bin"], Path(tmp) / "B" / "b.bin")
+
+    def test_merge_default_folders_different_names_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                self.assertTrue(manager.settings.folder_per_package)
+                first = GrabPackage(
+                    key="alpha", name="Alpha", folder="",
+                    links=[GrabLink(url="https://example.com/a.bin", name="a.bin")],
+                )
+                second = GrabPackage(
+                    key="beta", name="Beta", folder="",
+                    links=[GrabLink(url="https://example.com/b.bin", name="b.bin")],
+                )
+                grabber.packages = [first, second]
+                grabber._by_key = {"alpha": first, "beta": second}
+                window.grabber_page.rebuild([first, second])
+
+                with mock.patch("jdlite.ui.mainwindow.QMessageBox.warning") as warning:
+                    window._merge_grab_packages(["alpha", "beta"])
+                warning.assert_called_once()
+                self.assertIn("different download folders", warning.call_args.args[2])
+                self.assertEqual(grabber.packages, [first, second])
+
+                window._move_grabbed({first.links[0].uid})
+                window._move_grabbed({second.links[0].uid})
+                paths = {link.name: Path(link.path)
+                         for _package, link in manager.iter_links()}
+                self.assertEqual(paths["a.bin"], Path(tmp) / "Alpha" / "a.bin")
+                self.assertEqual(paths["b.bin"], Path(tmp) / "Beta" / "b.bin")
+
+
+if __name__ == "__main__":
+    unittest.main()

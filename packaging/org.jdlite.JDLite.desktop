@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=JDLite
+GenericName=Download Manager
+Comment=Native Qt download manager with LinkGrabber
+Exec=jdlite %U
+Icon=org.jdlite.JDLite
+Terminal=false
+Categories=Network;FileTransfer;Qt;
+Keywords=download;downloader;jdownloader;youtube;linkgrabber;manager;
+StartupNotify=true
+StartupWMClass=jdlite
+X-JDLite-Version=1.2.0
