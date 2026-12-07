@@ -205,13 +205,15 @@ class QualityDialog(QDialog):
         row = self._selected_row()
         container = str(self.container_box.currentData() or "auto")
         forced = container in ("mp4", "mkv", "webm")
+        # ``source`` deliberately has no forced extension; the job keeps the
+        # container the streams already use and the visible name stays intact.
+        ext = container if forced else ""
         audio = str(self.audio_box.currentData() or "best-m4a")
         size = 0
         if row is None:
             selector = quality_selector("", audio)
             label = "best"
             video_id = ""
-            ext = container if forced else ""
         elif row.get("acodec"):
             # This rendition already carries sound; adding an audio stream
             # would produce a duplicate track.
@@ -219,13 +221,11 @@ class QualityDialog(QDialog):
             label = _quality_label(row)
             video_id = str(row["id"])
             audio = "muxed"
-            ext = container if forced else ""
             size = int(row.get("size") or 0)
         else:
             selector = quality_selector(str(row["id"]), audio)
             label = _quality_label(row)
             video_id = str(row["id"])
-            ext = container if forced else ""
             size = int(row.get("size") or 0) + self._audio_size(audio)
         return {
             "format": selector,

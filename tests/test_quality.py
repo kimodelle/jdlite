@@ -28,6 +28,7 @@ from jdlite.manager import DownloadManager  # noqa: E402
 from jdlite.models import State  # noqa: E402
 from jdlite.stats import StatsTracker  # noqa: E402
 from jdlite.ui.downloadview import COL_COMMENT, DownloadTree  # noqa: E402
+from jdlite.ui.quality_dialog import QualityDialog  # noqa: E402
 
 QUALITY_FORMATS = [
     {"id": "137", "height": 1080, "fps": 30, "ext": "mp4",
@@ -270,6 +271,64 @@ class GrabberQualityTest(unittest.TestCase):
         self.assertEqual(link.name, "Clip.webm")
 
 
+class QualityDialogChoiceTest(unittest.TestCase):
+    """The dialog's source option must not become an ``.auto`` file name."""
+
+    def setUp(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        self.app = QApplication.instance() or QApplication([])
+        self.tmp = Path(tempfile.mkdtemp(prefix="jdlite-quality-dialog-"))
+        self.grabber = LinkGrabber(Settings(download_dir=str(self.tmp)),
+                                   AccountStore())
+        self.link = self._link()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _link(self) -> GrabLink:
+        package = GrabPackage(key="https://example.com/v/1", name="Clip")
+        link = GrabLink(url="https://example.com/v/1", name="Clip.webm",
+                        engine="ytdlp")
+        package.links.append(link)
+        self.grabber.packages.append(package)
+        return link
+
+    def _choose(self, container: str) -> dict:
+        dialog = QualityDialog("Clip", quality_formats(VIDEO_INFO),
+                               current={"video_id": "137"})
+        index = dialog.container_box.findData(container)
+        self.assertGreaterEqual(index, 0)
+        dialog.container_box.setCurrentIndex(index)
+        return dialog.choice()
+
+    def test_source_container_keeps_the_source_name(self):
+        choice = self._choose("auto")
+        self.assertEqual(choice["container"], "auto")
+        self.assertEqual(choice["ext"], "")
+        self.assertTrue(self.grabber.set_quality(self.link.uid, choice))
+        self.assertEqual(self.link.name, "Clip.webm")
+        self.assertNotIn(".auto", self.link.name)
+
+    def test_switching_containers_updates_and_restores_the_name(self):
+        for container, expected in (("mp4", "Clip.mp4"),
+                                    ("auto", "Clip.webm"),
+                                    ("mp4", "Clip.mp4"),
+                                    ("auto", "Clip.webm")):
+            choice = self._choose(container)
+            self.assertTrue(self.grabber.set_quality(self.link.uid, choice),
+                            container)
+            self.assertEqual(self.link.name, expected)
+        self.assertTrue(self.grabber.set_quality(self.link.uid, None))
+        self.assertEqual(self.link.name, "Clip.webm")
+
+    def test_old_auto_suffix_is_replaced_by_a_pick(self):
+        self.link.name = "Clip.auto"
+        choice = self._choose("mp4")
+        self.assertTrue(self.grabber.set_quality(self.link.uid, choice))
+        self.assertEqual(self.link.name, "Clip.mp4")
+
+
 class ManagerQualityTest(unittest.TestCase):
     """Quality can be picked for a queued link in the Downloads list."""
 
@@ -311,6 +370,14 @@ class ManagerQualityTest(unittest.TestCase):
         self.assertEqual(Path(link.path), self.tmp / "Clip" / "Clip.mp4")
         self.assertNotIn(old_path, self.manager._taken_paths)
         self.assertEqual(link.size, 1_100_000)
+
+    def test_source_container_keeps_the_queued_name_and_path(self):
+        link = self._link()
+        self.assertTrue(self.manager.set_quality(link.uid, {
+            "format": "137+140/137", "container": "auto", "ext": "",
+            "label": "1080p · source", "video_id": "137", "audio": "140"}))
+        self.assertEqual(link.name, "Clip.webm")
+        self.assertEqual(Path(link.path), self.tmp / "Clip" / "Clip.webm")
 
     def test_quality_is_shown_in_the_download_row(self):
         link = self._link()

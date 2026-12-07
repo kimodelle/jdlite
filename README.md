@@ -20,8 +20,9 @@ to print the installed version.
 - **Per-link quality picker.** A **Quality…** action on LinkGrabber links and on
   queued links in the Downloads list lets you choose the video stream, its audio
   stream and the container before the download starts.
-- **MP4 by default.** Every video downloads as one MP4 file: separate video and
-  audio streams, and split HLS/DASH parts, are merged or remuxed automatically.
+- **MP4 by default.** By default, every video downloads as one MP4 file:
+  separate video and audio streams, and split HLS/DASH parts, are merged or
+  remuxed automatically.
 - **MKV fallback.** If MP4 cannot hold a stream's codec, the download retries
   once as MKV instead of failing.
 
@@ -365,7 +366,7 @@ become unverified on the next start instead of staying silently accepted.
 ## Tests
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 265 tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 269 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 

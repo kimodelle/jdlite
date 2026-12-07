@@ -159,6 +159,43 @@ class Link:
 #: Suffixes a quality pick may replace on a link's visible name.
 _QUALITY_SUFFIXES = {".mp4", ".mkv", ".webm", ".m4a", ".opus", ".ogg", ".mp3"}
 
+#: Suffixes an earlier pick could impose, including the short-lived ``.auto``.
+_QUALITY_IMPOSED_SUFFIXES = _QUALITY_SUFFIXES | {".auto"}
+
+
+def _quality_extension(picked: dict[str, Any]) -> str:
+    """The concrete extension a pick asks for, or empty for the source format."""
+    extension = str(picked.get("ext") or "").lstrip(".").lower()
+    if extension and extension != "auto":
+        return extension
+    container = str(picked.get("container") or "").lstrip(".").lower()
+    if container in {"mp4", "mkv", "webm"}:
+        return container
+    return ""
+
+
+def _quality_name(link: "Link", picked: dict[str, Any], extension: str) -> None:
+    """Apply *extension* to the visible name without losing a user rename.
+
+    A pick never renames to ``auto``: the source container is unknown until the
+    job runs, so the name keeps the source's extension.  When the current name
+    is only the output of an earlier pick, the original stem is reused, which
+    also recovers links renamed to ``.auto`` by older builds.
+    """
+    original = str(picked.get("was") or "")
+    source_stem, _source_suffix = os.path.splitext(original)
+    stem, suffix = os.path.splitext(link.name)
+    if not extension:
+        if (source_stem and stem == source_stem
+                and suffix.lower() in _QUALITY_IMPOSED_SUFFIXES):
+            link.name = original
+        return
+    if not (source_stem and stem == source_stem
+            and suffix.lower() in _QUALITY_IMPOSED_SUFFIXES):
+        source_stem = stem
+    if source_stem:
+        link.name = f"{source_stem}.{extension}"
+
 
 def apply_quality(link: "Link", choice: dict[str, Any] | None) -> bool:
     """Store (or clear) a yt-dlp quality pick on *link*.
@@ -175,7 +212,10 @@ def apply_quality(link: "Link", choice: dict[str, Any] | None) -> bool:
         # has renamed the link in the meantime.
         previous = str(stored.get("was") or "")
         if previous and previous != link.name:
-            link.name = previous
+            previous_stem, _ = os.path.splitext(previous)
+            stem, _ = os.path.splitext(link.name)
+            if previous_stem and stem == previous_stem:
+                link.name = previous
         return True
     picked = dict(choice)
     stored = link.meta.get("quality")
@@ -185,13 +225,8 @@ def apply_quality(link: "Link", choice: dict[str, Any] | None) -> bool:
         picked["was"] = link.name
     link.meta["quality"] = picked
     # The visible name must announce the file the job will actually produce,
-    # including when a container is forced.
-    extension = str(picked.get("ext") or picked.get("container") or "")
-    extension = extension.lstrip(".").lower()
-    if extension:
-        stem, suffix = os.path.splitext(link.name)
-        if stem and suffix.lower() in _QUALITY_SUFFIXES:
-            link.name = f"{stem}.{extension}"
+    # including when a container is forced. ``auto`` keeps the source name.
+    _quality_name(link, picked, _quality_extension(picked))
     size = picked.get("size")
     if isinstance(size, int) and size > 0:
         link.size = size
