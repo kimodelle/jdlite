@@ -1171,6 +1171,13 @@ class DownloadManager(QObject):
         headers.update(auth_headers_for(account))
         if self.settings.user_agent:
             headers["User-Agent"] = self.settings.user_agent
+        # LinkCrawler rule headers travel with the grabbed link and are
+        # authoritative: a rule may deliberately override a default header.
+        custom = link.meta.get("headers")
+        if isinstance(custom, dict):
+            for name, value in custom.items():
+                if isinstance(name, str) and isinstance(value, str) and name and value:
+                    headers[name] = value
         options = JobOptions(
             dest=dest,
             chunks=self.settings.chunks_per_file,

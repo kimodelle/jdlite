@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from .crawler_rules import MAX_RULES
+
 APP_NAME = "jdlite"
 APP_TITLE = "JDLite"
 APP_VERSION = "1.2.0"
@@ -146,6 +148,7 @@ class Settings:
     grabber_views: list[dict[str, Any]] = field(default_factory=list)
     grabber_view: str = ""
     grabber_filters: list[dict[str, Any]] = field(default_factory=list)
+    crawler_rules: list[dict[str, Any]] = field(default_factory=list)
 
     # Packagizer rules (persisted as dictionaries so old settings keep loading)
     packagizer_rules: list[dict[str, Any]] = field(default_factory=list)
@@ -177,6 +180,7 @@ class Settings:
         settings.packagizer_rules = _dict_list(data.get("packagizer_rules"))
         settings.grabber_views = _dict_list(data.get("grabber_views"))
         settings.grabber_filters = _dict_list(data.get("grabber_filters"))
+        settings.crawler_rules = _dict_list(data.get("crawler_rules"))[:MAX_RULES]
         if not settings.download_dir:
             settings.download_dir = str(user_downloads_dir())
         settings.max_concurrent = max(1, min(16, settings.max_concurrent))

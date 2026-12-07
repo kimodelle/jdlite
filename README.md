@@ -32,6 +32,7 @@ to print the installed version.
 |---|---|
 | LinkGrabber tab: analyse pasted links, sizes, availability, package per page | LinkGrabber with link checking |
 | Packagizer-style rules: ordered URL/file-name regex matches, rename, package name, folder, comment and stop-after-rule | Packagizer |
+| LinkCrawler rules: ordered URL regex rules that rewrite matching links with capture groups and add custom request headers; the first match wins, the headers reach page checks, yt-dlp metadata and downloads, and JDLite's HTTP client drops them on cross-origin redirects | LinkCrawler rules (local subset) |
 | Permanent LinkGrabber filters (text/regex) with **Show filtered** restore, plus saved views (text/regex, show/hide matches) | LinkGrabber filters/views |
 | Merge selected LinkGrabber packages when effective folders agree (conflicts refused), per-package download folder, pre-download file rename | Merge packages, download paths, rename |
 | Packages + links tree, per-row progress bars, speed, ETA, status, sortable columns | Download list |
@@ -52,9 +53,10 @@ to print the installed version.
 Not implemented on purpose (they need proprietary plugins or a browser):
 MEGA/1fichier/Rapidgator-style host plugins, automatic captcha solving (the
 hand-off opens the challenge and imports a session **you** provide; there is no
-OCR, recogniser farm, browser extension or bundled solver), DLC/CCF
-containers, router reconnect by itself (there is a reconnect **script** hook),
-MyJDownloader remote control and a browser extension. Direct links, pages,
+OCR, recogniser farm, browser extension or bundled solver), LinkCrawler
+DEEPDECRYPT/JavaScript rule actions, DLC/CCF containers, router reconnect by
+itself (there is a reconnect **script** hook), MyJDownloader remote control and
+a browser extension. Direct links, pages,
 containers and basic-auth hosts work. yt-dlp's complete extractor set is used
 for link recognition: with the yt-dlp Python package installed (the normal
 distro package), JDLite asks all ~1,750 site extractors which URLs they own.
@@ -273,6 +275,15 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
    **Tools → Packagizer rules…** adds ordered URL/file-name
    rules that run when links move to Downloads and can rename, set the package,
    folder or comment, and stop after a match.
+   **Rules…** in the LinkGrabber (or **Tools → LinkCrawler rules…**) adds
+   ordered URL regex rules that rewrite a matching link and/or attach custom
+   request headers; the first matching enabled rule wins. Rules apply to links
+   you add and to links found by page crawls, and their headers travel with the
+   page check, yt-dlp metadata and the download. Header values are stored in
+   `settings.json` and saved link metadata in `downloads.json` in plain text.
+   JDLite's HTTP client drops those headers on a redirect to another origin;
+   yt-dlp handles its own redirects, so that protection does not cover yt-dlp
+   downloads. Add a rule for another origin if it needs the headers.
    **Filters…** adds permanent hide filters; **Show filtered** restores the
    hidden rows temporarily, while the Views menu saves and restores display
    filters.
@@ -301,9 +312,10 @@ file, per-host limit, retries, timeout, speed limit, proxy, user agent, theme
 (desktop / dark / light), clipboard behaviour, tray behaviour, the yt-dlp
 binary, full-extractor link recognition, the opt-in yt-dlp page probe and
 browser cookies, page crawling, extraction and the reconnect script. Packagizer
-rules, permanent LinkGrabber filters and saved views live in the same settings
-file and are managed from **Tools → Packagizer rules…**, **Tools → LinkGrabber
-filters…** and the LinkGrabber's view controls.
+rules, LinkCrawler rules, permanent LinkGrabber filters and saved views live in
+the same settings file and are managed from **Tools → Packagizer rules…**,
+**Tools → LinkCrawler rules…**, **Tools → LinkGrabber filters…** and the
+LinkGrabber's view controls.
 
 ## Files
 
@@ -327,6 +339,7 @@ jdlite/
   engine_ytdlp.py   media downloads through the yt-dlp CLI
   ytdlp_registry.py yt-dlp's extractor inventory and per-URL matching
   extractor.py      link analysis: probes, page crawling, containers, playlists
+  crawler_rules.py  ordered LinkCrawler URL rewrites and request headers
   grabber.py        LinkGrabber model between the analyser and the UI
   net.py            redirect/cookie aware HTTP client, probes, token bucket
   accounts.py       host accounts + keyring
@@ -366,7 +379,7 @@ become unverified on the next start instead of staying silently accepted.
 ## Tests
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 270 tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 287 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 
@@ -399,7 +412,14 @@ through the external tools, a live three-volume RAR download through the HTTP
 engine and UI covering the waiting state, extraction, deletion, notification
 and rendered rows, and a live corrupt-RAR download covering the single failure
 notification, red rows and kept archive), the scheduler,
-the model and the single-instance socket. Captcha tests cover challenge-page and
+the model and the single-instance socket. LinkCrawler-rule tests cover rule
+validation and first-match ordering (including overlapping rules, emitted media
+candidates, host/name refresh and page links rewritten before the media
+filter), malformed regex/absolute-replacement handling, header parsing and
+injection refusal, the editor, 100-rule cap, LinkGrabber button, the real
+MainWindow menu action and dialog save path, and header-gated HTTP runs for a
+rewritten direct link, a page-crawled link and a cross-origin redirect through
+the analyzer, queue and download engine. Captcha tests cover challenge-page and
 yt-dlp-error recognition (including negative articles and a plain 403), cookie
 header/Netscape parsing and host scoping, the HTTP and yt-dlp hand-off (including a header-only cloud challenge, 200/206
 mid-download HTML challenges in both the segmented and single-stream paths, and

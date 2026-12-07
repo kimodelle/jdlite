@@ -46,8 +46,10 @@ def _base_command(executable: str, options: JobOptions) -> list[str]:
     command = [executable, "--no-warnings", "--no-colors", "--newline", "--no-mtime"]
     if options.cookies_browser and not options.cookie_entries:
         command += ["--cookies-from-browser", options.cookies_browser]
-    if options.user_agent:
-        command += ["--user-agent", options.user_agent]
+    rule_agent = next((value for name, value in options.headers.items()
+                       if name.lower() == "user-agent" and value), "")
+    if rule_agent or options.user_agent:
+        command += ["--user-agent", rule_agent or options.user_agent]
     for name, value in options.headers.items():
         if not value:
             continue

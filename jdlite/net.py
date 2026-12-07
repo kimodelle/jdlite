@@ -600,6 +600,15 @@ class Response:
         return False
 
 
+#: Redirect requests keep only ordinary request headers.  Custom headers
+#: (for example a rule's X-API-Key) belong to the origin they were configured
+#: for and must not follow a redirect to another host.
+_SAFE_REDIRECT_HEADERS = frozenset({
+    "accept", "accept-encoding", "connection", "cookie", "referer",
+    "range", "user-agent",
+})
+
+
 def http_open(
     url: str,
     *,
@@ -643,6 +652,9 @@ def http_open(
             # they were meant for, even when a server redirects elsewhere.
             # Cookies are scoped by host, not port, so a same-host redirect
             # (including a CDN port change) keeps the explicit Cookie header.
+            for name in list(request_headers):
+                if name.lower() not in _SAFE_REDIRECT_HEADERS:
+                    request_headers.pop(name, None)
             for name in ("Authorization", "Cookie", "Proxy-Authorization"):
                 if (name == "Cookie" and host.lower() == origin[1]
                         and this_origin[0] == origin[0]):

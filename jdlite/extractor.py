@@ -21,6 +21,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .accounts import AccountStore, auth_headers_for
 from .config import Settings
+from .crawler_rules import CrawlerRules, RuleHit
 from .engine_ytdlp import (
     describe_media,
     find_ytdlp,
@@ -348,9 +349,15 @@ def _script_media_urls(text: str, base: str) -> tuple[list[str], list[str]]:
 
 
 def crawl_page(text: str, base_url: str, *, allow_all: bool, limit: int = 400,
-               keep: Callable[[str], bool] | None = None
+               keep: Callable[[str], bool] | None = None,
+               transform: Callable[[str], str] | None = None
                ) -> tuple[str, list[str], list[str], list[str]]:
-    """Parse a page, returning links, embedded players and explicit media."""
+    """Parse a page, returning links, embedded players and explicit media.
+
+    *transform* runs before de-duplication and the extension/media filter, so
+    a LinkCrawler rewrite can turn a non-media page link into a download.
+    """
+    transform = transform or (lambda value: value)
     parser = PageParser(base_url)
     try:
         parser.feed(text)
@@ -366,15 +373,18 @@ def crawl_page(text: str, base_url: str, *, allow_all: bool, limit: int = 400,
         for raw in script_explicit:
             url = normalize_url(raw)
             if url:
-                explicit_media.add(url)
+                explicit_media.add(transform(url))
     for raw in parser.media:
         url = normalize_url(raw)
         if url:
-            explicit_media.add(url)
+            explicit_media.add(transform(url))
     result: list[str] = []
     seen: set[str] = set()
     for raw in candidates:
         url = normalize_url(raw)
+        if not url:
+            continue
+        url = transform(url)
         if not url or url in seen:
             continue
         if url.split("?")[0] == base_url.split("?")[0]:
@@ -393,9 +403,11 @@ def crawl_page(text: str, base_url: str, *, allow_all: bool, limit: int = 400,
 
 
 def crawl_html(text: str, base_url: str, *, allow_all: bool, limit: int = 400,
-               keep: Callable[[str], bool] | None = None) -> tuple[str, list[str]]:
-    title, links, _embeds, _explicit = crawl_page(text, base_url, allow_all=allow_all,
-                                                   limit=limit, keep=keep)
+               keep: Callable[[str], bool] | None = None,
+               transform: Callable[[str], str] | None = None) -> tuple[str, list[str]]:
+    title, links, _embeds, _explicit = crawl_page(
+        text, base_url, allow_all=allow_all, limit=limit, keep=keep,
+        transform=transform)
     return title, links
 
 
@@ -436,6 +448,11 @@ class Analyzer:
         self._futures: list = []
         self._lock = threading.Lock()
         self._cookies = CookieStore()
+        self._rules = CrawlerRules.from_settings(self.settings.crawler_rules)
+        # One decision per URL (and per rewritten URL).  A later rule must not
+        # supplement the first match when _emit sees the rewritten candidate.
+        self._rule_hits: dict[str, RuleHit] = {}
+        self._rule_lock = threading.Lock()
         self._ytdlp_available = bool(find_ytdlp(self.settings.ytdlp_path))
         self._probe_count = 0
         self._probe_lock = threading.Lock()
@@ -472,7 +489,38 @@ class Analyzer:
                     cookies = []
                 if cookies:
                     candidate.meta.setdefault("cookies", cookies)
+                # Every candidate, including yt-dlp playlist entries and media
+                # metadata, gets the same one-shot rule decision here.  The
+                # cache also keeps a rewritten URL from matching a later rule.
+                hit = self._rule_hit(candidate.url)
+                if hit.url != candidate.url:
+                    self._rewrite_candidate(candidate, hit.url)
+                headers = dict(hit.headers)
+                if headers:
+                    current = candidate.meta.get("headers")
+                    if isinstance(current, dict):
+                        headers.update({str(name): str(value)
+                                        for name, value in current.items()
+                                        if str(name) and str(value)})
+                    candidate.meta["headers"] = headers
+                    for name, value in headers.items():
+                        if name.lower() == "referer" and value and not candidate.referer:
+                            candidate.referer = value
         self._emit_events(kind, **payload)
+
+    @staticmethod
+    def _rewrite_candidate(candidate: Candidate, new_url: str) -> None:
+        """Move a candidate to its rule target and refresh URL-derived fields."""
+        old_url = candidate.url
+        old_name = sanitize_filename(
+            _media_name_from_url(old_url) if candidate.engine == "ytdlp"
+            else name_from_url(old_url), "file")
+        candidate.url = new_url
+        candidate.host = host_label(new_url)
+        if candidate.name == old_name:
+            candidate.name = sanitize_filename(
+                _media_name_from_url(new_url) if candidate.engine == "ytdlp"
+                else name_from_url(new_url), "file")
 
     # ------------------------------------------------------------------ public
     def stop(self) -> None:
@@ -487,6 +535,8 @@ class Analyzer:
                 roots.append(str(local))
                 continue
             url = normalize_url(raw)
+            if url:
+                url, _headers = self._apply_rules(url)
             if url and url not in seen:
                 seen.add(url)
                 roots.append(url)
@@ -524,10 +574,41 @@ class Analyzer:
     def _headers(self, url: str, referer: str = "") -> dict[str, str]:
         account = self.accounts.for_host(urlsplit(url).hostname or "")
         headers = {"User-Agent": self.settings.user_agent}
-        if referer:
-            headers["Referer"] = referer
         headers.update(auth_headers_for(account))
+        headers.update(self._rule_headers_for(url))
+        if referer and not any(name.lower() == "referer" for name in headers):
+            headers["Referer"] = referer
         return headers
+
+    # -------------------------------------------------------------- rules
+    def _rule_hit(self, url: str) -> RuleHit:
+        """Return the one rule decision for *url*, applying it at most once."""
+        if not url:
+            return RuleHit(url=url)
+        with self._rule_lock:
+            hit = self._rule_hits.get(url)
+            if hit is not None:
+                return hit
+        hit = self._rules.apply(url)
+        with self._rule_lock:
+            # Another crawler thread may have won the race while the regex ran.
+            existing = self._rule_hits.get(url)
+            if existing is not None:
+                return existing
+            self._rule_hits[url] = hit
+            if hit.url != url:
+                self._rule_hits.setdefault(
+                    hit.url, RuleHit(url=hit.url, headers=dict(hit.headers),
+                                     rule=hit.rule))
+        return hit
+
+    def _apply_rules(self, url: str) -> tuple[str, dict[str, str]]:
+        """Apply the first matching crawler rule to a URL entering the grab."""
+        hit = self._rule_hit(url)
+        return hit.url, dict(hit.headers)
+
+    def _rule_headers_for(self, url: str) -> dict[str, str]:
+        return dict(self._rule_hit(url).headers)
 
     # ------------------------------------------------------------------ roots
     def _root(self, root: str, package_hint: str, index: int, total: int) -> None:
@@ -662,6 +743,7 @@ class Analyzer:
                 dest=Path("."), ytdlp_path=self.settings.ytdlp_path,
                 cookies_browser=self.settings.ytdlp_cookies_browser,
                 cookie_entries=self._cookies.export(),
+                headers=self._headers(root),
                 user_agent=self.settings.user_agent,
                 proxy=self.settings.proxy)
             playlist = ((looks_like_playlist_url(root)
@@ -929,7 +1011,7 @@ class Analyzer:
                 dest=Path("."), ytdlp_path=self.settings.ytdlp_path,
                 cookies_browser=self.settings.ytdlp_cookies_browser,
                 cookie_entries=self._cookies.export(),
-                headers={"Referer": referer} if referer else {},
+                headers=self._headers(url, referer),
                 user_agent=self.settings.user_agent,
                 proxy=self.settings.proxy)
             candidate = media_metadata(url, options, playlist=playlist,
@@ -1000,6 +1082,7 @@ class Analyzer:
                     "unsupported url"))
 
     def _probe_only_candidate(self, url: str, key: str, referer: str) -> None:
+        url, _headers = self._apply_rules(url)
         found = False
         try:
             if not self._stop.is_set():
@@ -1044,15 +1127,19 @@ class Analyzer:
         except (HttpError, OSError) as exc:
             log.info("crawl failed for %s: %s", url, exc)
             return "", [], [], [], []
+        def rule_url(link: str) -> str:
+            return self._rule_hit(link).url
+
         title, links, embeds, explicit = crawl_page(
             text, response.url or url,
             allow_all=self.settings.grab_all_page_links,
             limit=self.settings.max_crawl_links,
-            keep=self._keep_extractor_link)
+            keep=self._keep_extractor_link, transform=rule_url)
         probe_more: list[str] = []
         if self.settings.ytdlp_probe and not self.settings.grab_all_page_links:
             _title, all_links = crawl_html(text, response.url or url, allow_all=True,
-                                           limit=self.settings.max_crawl_links)
+                                           limit=self.settings.max_crawl_links,
+                                           transform=rule_url)
             seen = set(links)
             probe_more = [candidate for candidate in all_links
                           if candidate not in seen and self._is_probe_candidate(candidate)]
@@ -1067,6 +1154,7 @@ class Analyzer:
                       mine_pages: bool = True, stream: bool = False) -> None:
         if self._stop.is_set():
             return
+        url, _headers = self._apply_rules(url)
         if is_media_site(url):
             self._emit("link", key=key, candidate=Candidate.make(
                 url, engine="ytdlp", comment="page link", referer=referer,
@@ -1160,6 +1248,7 @@ class Analyzer:
         """Crawl one embedded player page and emit its real media links."""
         if self._stop.is_set():
             return
+        url, _headers = self._apply_rules(url)
         _title, links, probe_more, embeds, explicit = self._crawl(url, referer=referer)
         if links or probe_more:
             self._spawn_crawled(links, probe_more, key, url, mine_pages=False,

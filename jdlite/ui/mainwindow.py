@@ -49,6 +49,7 @@ from ..stats import StatsTracker
 from ..store import read_json, write_json
 from ..theme import apply_theme
 from .captcha_panel import CaptchaPanel
+from .crawler_rules_dialog import CrawlerRulesDialog
 from .downloadview import DownloadTree
 from .grabbview import LinkGrabberPanel
 from .filters_dialog import FiltersDialog
@@ -202,6 +203,9 @@ class MainWindow(QMainWindow):
         grab.addAction(clear)
 
         tools = bar.addMenu("&Tools")
+        crawler_rules = QAction("LinkCrawler rules…", self)
+        crawler_rules.triggered.connect(self._open_crawler_rules)
+        tools.addAction(crawler_rules)
         packagizer = QAction("Packagizer rules…", self)
         packagizer.triggered.connect(self._open_packagizer)
         tools.addAction(packagizer)
@@ -439,6 +443,7 @@ class MainWindow(QMainWindow):
         self.grabber_page.viewsChanged.connect(self._save_grab_views)
         self.grabber_page.viewChanged.connect(self._save_grab_view_name)
         self.grabber_page.filtersRequested.connect(self._open_grab_filters)
+        self.grabber_page.crawlerRulesRequested.connect(self._open_crawler_rules)
 
         self.captcha_panel.openRequested.connect(self._open_captcha)
         self.captcha_panel.resumeRequested.connect(self._resume_captcha)
@@ -1075,6 +1080,15 @@ class MainWindow(QMainWindow):
 
     def _open_accounts(self) -> None:
         AccountsDialog(self.accounts, self).exec()
+
+    def _open_crawler_rules(self) -> None:
+        dialog = CrawlerRulesDialog(self.settings.crawler_rules, self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        self.settings.crawler_rules = dialog.rules()
+        save_settings(self.settings)
+        self._log("info", f"LinkCrawler rules saved ({len(self.settings.crawler_rules)}); "
+                          "they apply to new links")
 
     def _open_packagizer(self) -> None:
         dialog = PackagizerDialog(self.settings.packagizer_rules, self)

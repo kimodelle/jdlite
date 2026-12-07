@@ -232,6 +232,7 @@ class LinkGrabberPanel(QWidget):
     viewsChanged = pyqtSignal(list)
     viewChanged = pyqtSignal(str)
     filtersRequested = pyqtSignal()
+    crawlerRulesRequested = pyqtSignal()
 
     def __init__(self, colors: dict[str, str], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -309,6 +310,11 @@ class LinkGrabberPanel(QWidget):
         self.filters_button.setProperty("flat", True)
         self.filters_button.setToolTip("Permanently hide matching links")
         self.filters_button.clicked.connect(self.filtersRequested.emit)
+        self.rules_button = QPushButton("Rules…")
+        self.rules_button.setProperty("flat", True)
+        self.rules_button.setToolTip(
+            "LinkCrawler rules: rewrite matching links and send custom headers")
+        self.rules_button.clicked.connect(self.crawlerRulesRequested.emit)
         self.show_filtered = QCheckBox("Show filtered (0)")
         self.show_filtered.setEnabled(False)
         self.show_filtered.setToolTip(
@@ -318,6 +324,7 @@ class LinkGrabberPanel(QWidget):
         tools.addWidget(self.save_view_button)
         tools.addWidget(self.delete_view_button)
         tools.addWidget(self.filters_button)
+        tools.addWidget(self.rules_button)
         tools.addWidget(self.show_filtered)
         tools.addStretch(1)
         self.move_button = QPushButton("Move to Downloads")
