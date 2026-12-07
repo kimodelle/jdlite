@@ -11,6 +11,7 @@ libarchive backend and the external unrar/7zip paths.
 | `rar5-hlink.rar` | RAR5 hardlink extraction | `rarfile` 4.5 test suite (`test/files/rar5-hlink.rar`), ISC license |
 | `rar3-solid.rar` | The solid-RAR limitation message | `rarfile` 4.5 test suite (`test/files/rar3-solid.rar`), ISC license |
 | `rar3-vols.part1.rar` … `part3.rar` | A real three-volume RAR set, extracted through `unrar`/`7zip` | `rarfile` 4.5 test suite (`test/files/rar3-vols.part*.rar`), ISC license |
+| `rar4-encrypted.rar` | RAR4 data encryption; password `12345678` | libarchive test suite (`libarchive/test/test_read_format_rar_encryption_data.rar.uu`), BSD-2-Clause |
 
 The RAR files are unmodified test data from
 <https://github.com/markokr/rarfile>, whose project is ISC-licensed (the

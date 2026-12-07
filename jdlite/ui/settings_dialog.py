@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -229,6 +230,28 @@ class SettingsDialog(QDialog):
                                         settings.extract_subfolder)
         for box in (self.auto_extract, self.extract_delete_archive, self.extract_subfolder):
             form.addRow(box)
+
+        self.extract_target_dir = QLineEdit(settings.extract_target_dir)
+        self.extract_target_dir.setPlaceholderText(
+            "Empty = beside the archive; otherwise the extraction root")
+        target_browse = QPushButton("Browse…")
+        target_browse.clicked.connect(self._browse_extract_dir)
+        target_row = QHBoxLayout()
+        target_row.setContentsMargins(0, 0, 0, 0)
+        target_row.addWidget(self.extract_target_dir, 1)
+        target_row.addWidget(target_browse)
+        target_holder = QWidget()
+        target_holder.setLayout(target_row)
+        form.addRow("Extraction folder", target_holder)
+
+        self.extract_passwords = QPlainTextEdit("\n".join(settings.extract_passwords))
+        self.extract_passwords.setPlaceholderText(
+            "One archive password per line; tried in order")
+        self.extract_passwords.setFixedHeight(90)
+        self.extract_passwords.setToolTip(
+            "Passwords are stored in settings.json in plain text. Wrong or "
+            "missing passwords leave the download complete with an extraction error.")
+        form.addRow("Archive passwords", self.extract_passwords)
         form.addRow(QLabel(""))
         form.addRow(QLabel("<b>Archive backend</b>"))
         backend = QLabel(library_report())
@@ -300,6 +323,12 @@ class SettingsDialog(QDialog):
         if path:
             self.download_dir.setText(path)
 
+    def _browse_extract_dir(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "Extraction folder", self.extract_target_dir.text())
+        if path:
+            self.extract_target_dir.setText(path)
+
     def _browse_ytdlp(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select the yt-dlp binary", "/usr/bin")
         if path:
@@ -351,6 +380,10 @@ class SettingsDialog(QDialog):
         updated.auto_extract = self.auto_extract.isChecked()
         updated.extract_delete_archive = self.extract_delete_archive.isChecked()
         updated.extract_subfolder = self.extract_subfolder.isChecked()
+        updated.extract_target_dir = self.extract_target_dir.text().strip()
+        updated.extract_passwords = [line for line in
+                                     self.extract_passwords.toPlainText().splitlines()
+                                     if line][:50]
 
         updated.reconnect_script = self.reconnect_script.text().strip()
         updated.reconnect_after_errors = self.reconnect_after.value()

@@ -91,6 +91,16 @@ def _dict_list(raw: Any) -> list[dict[str, Any]]:
     return [dict(item) for item in raw[:200] if isinstance(item, dict)]
 
 
+def _password_list(raw: Any) -> list[str]:
+    """Load a bounded password list from JSON or a legacy newline string."""
+    if isinstance(raw, str):
+        raw = raw.splitlines()
+    if not isinstance(raw, list):
+        return []
+    values = [str(item).replace("\r", "") for item in raw[:50]]
+    return [value for value in values if value]
+
+
 def _coerce(current: Any, raw: Any) -> Any:
     """Coerce a JSON value to the type of the current default."""
     try:
@@ -131,6 +141,8 @@ class Settings:
     auto_extract: bool = False
     extract_delete_archive: bool = False
     extract_subfolder: bool = True
+    extract_target_dir: str = ""
+    extract_passwords: list[str] = field(default_factory=list)
     reconnect_script: str = ""
     reconnect_after_errors: int = 0
 
@@ -181,6 +193,7 @@ class Settings:
         settings.grabber_views = _dict_list(data.get("grabber_views"))
         settings.grabber_filters = _dict_list(data.get("grabber_filters"))
         settings.crawler_rules = _dict_list(data.get("crawler_rules"))[:MAX_RULES]
+        settings.extract_passwords = _password_list(data.get("extract_passwords"))
         if not settings.download_dir:
             settings.download_dir = str(user_downloads_dir())
         settings.max_concurrent = max(1, min(16, settings.max_concurrent))

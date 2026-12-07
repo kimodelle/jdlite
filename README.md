@@ -44,7 +44,7 @@ to print the installed version.
 | Clipboard monitor, drag & drop, container files (`.txt`, `.html`, `.m3u`, `.url`, `.json`) | Clipboard observation, container import |
 | yt-dlp backend with its full extractor set: all ~1,750 site extractors are matched against pasted and crawled links, so sites beyond the built-in media list use yt-dlp too; matching roots/container links go straight to yt-dlp, crawled page links are verified with cached metadata first and otherwise fall back to the page crawler; playlists expand; an opt-in, cached probe covers pages no extractor owns | Media host plugins |
 | Per-link **Quality…** picker for yt-dlp media in the LinkGrabber **and** for queued links in the Downloads list: choose the video stream, its audio stream and the container before downloading; every video defaults to one MP4 file, so separate video/audio streams (and split HLS/DASH parts) are merged or remuxed automatically; if MP4 cannot hold a stream's codec the download retries once as MKV instead of failing | Media format selection |
-| Post-download extraction (RAR3/RAR5, 7z, ZIPX) with `unrar`/`7zip`/`unzip`/`tar` used first when installed and libarchive as the in-process fallback | Auto-extraction |
+| Post-download extraction (RAR3/RAR5, 7z, ZIPX, ZIP and tar) with `unrar`/`7zip`/`unzip`/`tar` used first when installed and libarchive as the in-process fallback; optional target folder, ordered archive-password list and delete-after-extract | Auto-extraction |
 | Scheduler: start/stop/pause, speed limit, clipboard, quit at a set time | Scheduler |
 | Tray icon with quick actions and notifications | Tray / notifications |
 | Statistics: session totals, per-host traffic, live speed graph | Statistics |
@@ -181,6 +181,15 @@ sudo pacman -S unrar 7zip    # or the equivalent for your distribution
 ```
 
 ZIP and tar extraction work through `unzip`/`tar` as well.
+
+Auto-extraction writes below **Settings → Extraction → Extraction folder**
+(empty means beside the archive), optionally into a folder named after the
+archive. **Archive passwords** are tried in order, so a list can cover a
+batch of differently encrypted archives. Passwords are stored in plain text
+in `~/.config/jdlite/settings.json`; use file permissions if that matters.
+A wrong password, a corrupt archive, an unsafe path or a pre-existing
+non-empty target leaves the download itself complete and marks the row with
+an extraction error instead of blocking the queue.
 
 ## Archive backend: the options
 
@@ -379,7 +388,7 @@ become unverified on the next start instead of staying silently accepted.
 ## Tests
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 287 tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 311 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 

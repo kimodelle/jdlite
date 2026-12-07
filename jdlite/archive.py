@@ -21,7 +21,12 @@ import logging
 import lzma
 import re
 import shutil
+import stat
 import subprocess
+import tarfile
+import tempfile
+import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
 
@@ -93,10 +98,30 @@ def rar_tool_installed() -> bool:
     return bool(shutil.which("unrar") or _seven_zip(rar=True))
 
 
+def _redact_command(command: list[str]) -> list[str]:
+    """Hide password arguments from debug logs."""
+    redacted: list[str] = []
+    hide_next = False
+    for argument in command:
+        if hide_next:
+            redacted.append("***")
+            hide_next = False
+        elif argument in ("-P", "-p"):
+            redacted.append(argument)
+            hide_next = True
+        elif argument.startswith(("-P", "-p")) and len(argument) > 2:
+            redacted.append(argument[:2] + "***")
+        else:
+            redacted.append(argument)
+    return redacted
+
+
 def _run(command: list[str], log_line: Callable[[str], None]) -> tuple[bool, str]:
-    log.debug("extract: %s", " ".join(command))
+    log.debug("extract: %s", " ".join(_redact_command(command)))
     try:
-        process = subprocess.run(command, capture_output=True, text=True, timeout=6 * 3600)
+        process = subprocess.run(
+            command, capture_output=True, text=True, timeout=6 * 3600,
+            stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
     output = (process.stdout or "") + (process.stderr or "")
@@ -124,8 +149,10 @@ def _extract_single_stream(path: Path, target: Path, log_line) -> tuple[bool, st
         return False, str(exc)
 
 
-def _libarchive_extract(path: Path, target: Path, log_line) -> tuple[bool, str]:
-    ok, message = libarchive.extract(path, target, log_line=log_line)
+def _libarchive_extract(path: Path, target: Path, log_line,
+                        passwords: Sequence[str] = ()) -> tuple[bool, str]:
+    ok, message = libarchive.extract(path, target, passwords=passwords,
+                                     log_line=log_line)
     if ok:
         return True, ""
     text = message.strip() or "libarchive could not extract the archive"
@@ -136,11 +163,22 @@ def _libarchive_extract(path: Path, target: Path, log_line) -> tuple[bool, str]:
         else:
             text += " — install unrar or 7zip for solid RAR archives"
     elif any(word in lowered for word in ("passphrase", "password", "encrypted")):
-        text += " — password-protected archives are not supported"
+        if passwords:
+            text += " — no configured archive password matched"
+        else:
+            text += " — add the password to the archive password list"
     return False, text
 
 
 def _first_error(errors: list[str], fallback: str) -> str:
+    # A backend that names a password or corruption problem is more useful
+    # than a bare "exit code 82" or unzip's failed-extension search.
+    markers = ("passphrase", "password", "encrypted", "truncated", "corrupt",
+               "unexpected end", "data error", "not a valid", "invalid")
+    for message in errors:
+        lowered = message.lower()
+        if any(marker in lowered for marker in markers):
+            return message.strip()
     for message in errors:
         if message.strip():
             return message.strip()
@@ -158,6 +196,79 @@ def _attempt_backends(attempts: list[Callable[[], tuple[bool, str]]],
         if message.strip():
             errors.append(message.strip())
     return False, _first_error(errors, fallback)
+
+
+def _password_values(passwords: Sequence[str]) -> list[str]:
+    """Passwords in order; an empty entry means "try without a password"."""
+    values = [password for password in passwords if password]
+    return values or [""]
+
+
+def _password_hint(message: str, passwords: Sequence[str]) -> str:
+    if not passwords:
+        return message
+    return f"{message} — tried {len(passwords)} configured password(s)"
+
+
+def _safe_entry(name: str) -> bool:
+    value = (name or "").replace("\\", "/")
+    if not value or value.startswith("/"):
+        return False
+    return all(part != ".." for part in value.split("/"))
+
+
+def _move_staged(staging: Path, target: Path) -> tuple[bool, str]:
+    """Move a successful no-subfolder extraction into place without merging."""
+    try:
+        children = list(staging.iterdir())
+    except OSError as exc:
+        return False, f"cannot read staged extraction: {exc}"
+    for child in children:
+        if (target / child.name).exists() or (target / child.name).is_symlink():
+            return False, f"extraction would overwrite existing path: {child.name}"
+    moved: list[Path] = []
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for child in children:
+            destination = target / child.name
+            shutil.move(str(child), str(destination))
+            moved.append(destination)
+    except OSError as exc:
+        for destination in moved:
+            if destination.is_dir():
+                shutil.rmtree(destination, ignore_errors=True)
+            else:
+                destination.unlink(missing_ok=True)
+        return False, f"cannot move extracted files into {target.name}: {exc}"
+    return True, ""
+
+
+def _unsafe_entry(path: Path, suffix: str) -> str:
+    """Return an unsafe ZIP/tar entry name, or an empty string.
+
+    The external tools are trusted only after the archive's names have been
+    checked; libarchive has its own secure flags for formats it reads.
+    """
+    try:
+        if suffix in (".zip", ".zipx"):
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode) or not _safe_entry(info.filename):
+                        return info.filename
+        elif suffix in TAR_SUFFIXES:
+            with tarfile.open(path, "r:*") as archive:
+                for member in archive.getmembers():
+                    if member.issym() or member.islnk():
+                        if not _safe_entry(member.linkname):
+                            return member.name
+                    if not _safe_entry(member.name):
+                        return member.name
+    except Exception:
+        # Corrupt or encrypted formats are reported by the extraction backend;
+        # preflight must never be the exception that wedges the worker.
+        return ""
+    return ""
 
 
 #: ``show.part02.rar`` — RAR's numbered multi-volume naming.
@@ -362,7 +473,8 @@ def _volume_hint(path: Path, *, tool_installed: bool, needs: str = "",
     return f" — {needs}" if needs else ""
 
 
-def _extract_into(path: Path, suffix: str, target: Path, log_line) -> tuple[bool, str]:
+def _extract_into(path: Path, suffix: str, target: Path, log_line,
+                   passwords: Sequence[str] = ()) -> tuple[bool, str]:
     if suffix in STREAM_SUFFIXES and not path.name.lower().endswith(
             (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")):
         return _extract_single_stream(path, target, log_line)
@@ -374,34 +486,53 @@ def _extract_into(path: Path, suffix: str, target: Path, log_line) -> tuple[bool
             return _libarchive_extract(path, target, log_line)
         return False, "tar is not installed"
 
+    values = _password_values(passwords)
+
     if suffix in (".zip", ".zipx"):
         attempts: list[Callable[[], tuple[bool, str]]] = []
-        if suffix == ".zip" and shutil.which("unzip"):
-            attempts.append(lambda: _run(
-                ["unzip", "-o", "-q", str(path), "-d", str(target)], log_line))
-        if libarchive.available():
-            attempts.append(lambda: _libarchive_extract(path, target, log_line))
+        unzip_path = shutil.which("unzip") if suffix == ".zip" else ""
         seven = _seven_zip()
-        if seven:
-            attempts.append(lambda: _run(
-                [seven, "x", "-y", f"-o{target}", str(path)], log_line))
+        for password in values:
+            if unzip_path:
+                command = [unzip_path, "-o", "-q"]
+                if password:
+                    command += ["-P", password]
+                command += [str(path), "-d", str(target)]
+                attempts.append(lambda command=command: _run(command, log_line))
+            if seven:
+                command = [seven, "x", "-y", f"-o{target}"]
+                command.append(f"-p{password}" if password else "-p")
+                command.append(str(path))
+                attempts.append(lambda command=command: _run(command, log_line))
+        if libarchive.available():
+            attempts.append(lambda: _libarchive_extract(
+                path, target, log_line, passwords))
         fallback = ("ZIPX extraction needs libarchive or 7zip" if suffix == ".zipx"
                     else "unzip is not installed")
-        return _attempt_backends(attempts, fallback)
+        ok, message = _attempt_backends(attempts, fallback)
+        return ok, _password_hint(message, passwords) if not ok else message
 
     if suffix == ".rar":
         attempts = []
-        if shutil.which("unrar"):
-            attempts.append(lambda: _run(
-                ["unrar", "x", "-o+", "-idq", str(path), str(target) + "/"], log_line))
-        if libarchive.available():
-            attempts.append(lambda: _libarchive_extract(path, target, log_line))
+        unrar = shutil.which("unrar")
         seven = _seven_zip(rar=True)
-        if seven:
-            attempts.append(lambda: _run(
-                [seven, "x", "-y", f"-o{target}", str(path)], log_line))
+        for password in values:
+            if unrar:
+                command = [unrar, "x", "-o+", "-idq",
+                           f"-p{password}" if password else "-p-",
+                           str(path), str(target) + "/"]
+                attempts.append(lambda command=command: _run(command, log_line))
+            if seven:
+                command = [seven, "x", "-y", f"-o{target}"]
+                command.append(f"-p{password}" if password else "-p")
+                command.append(str(path))
+                attempts.append(lambda command=command: _run(command, log_line))
+        if libarchive.available():
+            attempts.append(lambda: _libarchive_extract(
+                path, target, log_line, passwords))
         ok, message = _attempt_backends(attempts, "unrar is not installed")
         if not ok:
+            message = _password_hint(message, passwords)
             message += _volume_hint(
                 path,
                 tool_installed=rar_tool_installed(),
@@ -413,20 +544,30 @@ def _extract_into(path: Path, suffix: str, target: Path, log_line) -> tuple[bool
     if suffix == ".7z":
         attempts = []
         seven = _seven_zip()
-        if seven:
-            attempts.append(lambda: _run(
-                [seven, "x", "-y", f"-o{target}", str(path)], log_line))
+        for password in values:
+            if seven:
+                command = [seven, "x", "-y", f"-o{target}"]
+                command.append(f"-p{password}" if password else "-p")
+                command.append(str(path))
+                attempts.append(lambda command=command: _run(command, log_line))
         if libarchive.available():
-            attempts.append(lambda: _libarchive_extract(path, target, log_line))
-        return _attempt_backends(attempts, "7-Zip is not installed")
+            attempts.append(lambda: _libarchive_extract(
+                path, target, log_line, passwords))
+        ok, message = _attempt_backends(attempts, "7-Zip is not installed")
+        return ok, _password_hint(message, passwords) if not ok else message
 
     if suffix in (".001", ".002"):
         seven = _seven_zip()
         if seven:
-            ok, message = _run([seven, "x", "-y", f"-o{target}", str(path)], log_line)
-            if not ok:
-                message += _volume_hint(path, tool_installed=True, message=message)
-            return ok, message
+            for password in values:
+                command = [seven, "x", "-y", f"-o{target}"]
+                command.append(f"-p{password}" if password else "-p")
+                command.append(str(path))
+                ok, message = _run(command, log_line)
+                if ok:
+                    return True, ""
+            message += _volume_hint(path, tool_installed=True, message=message)
+            return False, _password_hint(message, passwords)
         message = "7-Zip is not installed (split volumes need it)"
         return False, message + _volume_hint(path, tool_installed=False, message=message)
 
@@ -434,27 +575,88 @@ def _extract_into(path: Path, suffix: str, target: Path, log_line) -> tuple[bool
 
 
 def extract_archive(path: Path, *, subfolder: bool = True, target_name: str = "",
+                    target_dir: Path | str | None = None,
+                    passwords: Sequence[str] = (),
                     log_line: Callable[[str], None] = lambda text: None) -> tuple[bool, str]:
-    """Extract ``path`` next to itself.  Returns (ok, message).
+    """Extract ``path``, optionally below ``target_dir``.  Returns (ok, message).
 
     ``target_name`` overrides the folder name: the manager passes the set's
     name from the request when a renamed destination would name it wrongly.
+    Empty ``target_dir`` keeps the historical location beside the archive.
     """
     suffix = archive_suffix(path)
     if not suffix:
         return False, "not an archive"
-    target = path.parent / (target_name or set_name(path)) if subfolder else path.parent
-    created_target = not target.exists()
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return False, f"cannot create {target.name}: {exc}"
+    unsafe = _unsafe_entry(path, suffix)
+    if unsafe:
+        return False, f"refusing unsafe path in archive: {unsafe!r}"
+    base = (Path(str(target_dir).strip()).expanduser()
+            if target_dir and str(target_dir).strip() else path.parent)
+    target = base / (target_name or set_name(path)) if subfolder else base
+    created_base = not base.exists()
+    empty_before = False
+    if subfolder and target.exists():
+        try:
+            if not target.is_dir():
+                return False, f"extraction target is not a folder: {target}"
+            empty_before = not any(target.iterdir())
+            if not empty_before:
+                return False, f"extraction target already exists: {target.name}"
+        except OSError as exc:
+            return False, f"cannot inspect {target}: {exc}"
 
-    ok, message = _extract_into(path, suffix, target, log_line)
-    if not ok and subfolder and created_target:
-        # A half-written output would block a retry after the missing backend
-        # is installed: the manager treats an existing target as extracted.
-        shutil.rmtree(target, ignore_errors=True)
+    staging: Path | None = None
+    created_target = False
+    if not subfolder:
+        # Source-folder mode writes beside existing downloads. Stage the whole
+        # extraction so a wrong password or a collision cannot leave partial
+        # output in the user's folder.
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".jdlite-extract-", dir=base))
+        except OSError as exc:
+            return False, f"cannot create extraction staging folder in {base.name}: {exc}"
+        extraction_target = staging
+    else:
+        created_target = not target.exists()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return False, f"cannot create {target.name}: {exc}"
+        extraction_target = target
+
+    try:
+        ok, message = _extract_into(
+            path, suffix, extraction_target, log_line, passwords)
+        if ok and staging is not None:
+            ok, message = _move_staged(staging, target)
+    except Exception as exc:
+        # The public API always returns a result; corrupted streams and
+        # backend surprises must not escape with a half-created target.
+        ok = False
+        message = f"unexpected extraction error: {exc}"
+
+    if not ok:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        elif subfolder:
+            # A half-written output would block a retry after the missing backend
+            # is installed: the manager treats an existing target as extracted.
+            # Do not delete a pre-existing folder that held unrelated files.
+            try:
+                empty = not any(target.iterdir())
+            except OSError:
+                empty = False
+            if created_target or empty_before or empty:
+                shutil.rmtree(target, ignore_errors=True)
+        if created_base:
+            try:
+                if base.is_dir() and not any(base.iterdir()):
+                    base.rmdir()
+            except OSError:
+                pass
+    elif staging is not None:
+        shutil.rmtree(staging, ignore_errors=True)
     return ok, message
 
 

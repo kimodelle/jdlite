@@ -19,6 +19,7 @@ import logging
 import os
 import stat
 import threading
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -139,6 +140,11 @@ class _Api:
             if hasattr(lib, "archive_entry_pathname_utf8") else None
         )
         self.readers = [function(name, ctypes.c_int, [void]) for name in self.formats]
+        self.add_passphrase = (
+            function("archive_read_add_passphrase", ctypes.c_int,
+                     [void, ctypes.c_char_p])
+            if hasattr(lib, "archive_read_add_passphrase") else None
+        )
 
 
 _lock = threading.Lock()
@@ -262,6 +268,7 @@ def _resolve_hardlink(name: str, root: Path) -> Path | None:
 
 
 def extract(path: Path | str, target: Path | str, *,
+            passwords: Sequence[str] = (),
             log_line: Callable[[str], None] = lambda text: None) -> tuple[bool, str]:
     """Extract every entry of ``path`` below ``target``.  Returns (ok, message).
 
@@ -284,6 +291,9 @@ def extract(path: Path | str, target: Path | str, *,
         lib.filter_all(archive)
         for reader in handle.readers:
             reader(archive)
+        for password in passwords:
+            if password and lib.add_passphrase is not None:
+                lib.add_passphrase(archive, os.fsencode(password))
         if lib.open_filename(archive, os.fsencode(str(path)), _BLOCK_SIZE) != ARCHIVE_OK:
             return False, _error(lib, archive)
 

@@ -167,7 +167,9 @@ class DownloadManager(QObject):
                         and is_archive(Path(link.path))
                         and is_first_volume(Path(self._volume_name(link)))):
                     target = self._extraction_target(link)
-                    if not target.exists() and link.meta.get("extracted") is None:
+                    if (link.meta.get("extracted") is None
+                            and (not self.settings.extract_subfolder
+                                 or not target.exists())):
                         self._pending_extraction.append(link.uid)
                 self._index[link.uid] = (package, link)
                 if link.path:
@@ -1346,12 +1348,16 @@ class DownloadManager(QObject):
     SET_WAIT = "waiting for the other volumes"
 
     def _extraction_target(self, link: Link) -> Path:
-        """Folder the link's archive extracts into: the set's own folder."""
+        """Folder the link's archive extracts into."""
         path = Path(link.path)
         # The requested name names the set; a destination renamed by a
         # collision must still extract into the set's own folder.
         name = set_name(link.name) if link.name and volume_key(link.name) else ""
-        return path.parent / (name or set_name(path))
+        base = (Path(self.settings.extract_target_dir.strip()).expanduser()
+                if self.settings.extract_target_dir.strip() else path.parent)
+        if not self.settings.extract_subfolder:
+            return base
+        return base / (name or set_name(path))
 
     @staticmethod
     def _volume_name(link: Link) -> str:
@@ -1462,31 +1468,39 @@ class DownloadManager(QObject):
         siblings = tuple(member.uid for member in members if member.uid != link.uid)
 
         def work() -> None:
-            ok, message = extract_archive(
-                path,
-                subfolder=self.settings.extract_subfolder,
-                target_name=target.name,
-                log_line=lambda text: self.logMessage.emit("info", f"extract: {text}"),
-            )
-            delete_attempted = False
-            if ok and self.settings.extract_delete_archive:
-                delete_attempted = True
-                for volume in volumes:
-                    try:
-                        volume.unlink(missing_ok=True)
-                    except OSError:
-                        continue
-            # A deleted archive must not look like a missing download on the
-            # next start; point the link at what extraction produced instead.
-            # Without a subfolder the payload lands in the download folder.
+            ok = False
+            message = ""
             extracted = ""
-            if ok and delete_attempted:
-                if target.is_dir():
+            deleted_siblings: tuple[str, ...] = ()
+            try:
+                ok, message = extract_archive(
+                    path,
+                    subfolder=self.settings.extract_subfolder,
+                    target_name=target.name,
+                    target_dir=(self.settings.extract_target_dir.strip() or None),
+                    passwords=self.settings.extract_passwords,
+                    log_line=lambda text: self.logMessage.emit("info", f"extract: {text}"),
+                )
+                delete_attempted = False
+                if ok and self.settings.extract_delete_archive:
+                    delete_attempted = True
+                    for volume in volumes:
+                        try:
+                            volume.unlink(missing_ok=True)
+                        except OSError:
+                            continue
+                # A deleted archive must not look like a missing download on the
+                # next start; point the link at what extraction produced instead.
+                if ok and delete_attempted and target.is_dir():
                     extracted = str(target)
-                elif not self.settings.extract_subfolder:
-                    extracted = str(path.parent)
+                    deleted_siblings = siblings
+            except Exception as exc:  # pragma: no cover - defensive boundary
+                # A backend or filesystem surprise must settle the link, not
+                # leave it extracting forever and block the queue.
+                log.exception("extraction crashed for %s", path)
+                message = f"unexpected extraction error: {exc}"
             self._events.put(("extracted", link.uid, ok, message, extracted,
-                              siblings if delete_attempted else ()))
+                              deleted_siblings))
 
         thread = threading.Thread(target=work, name=f"extract-{link.uid}", daemon=True)
         self._archive_pool = [item for item in self._archive_pool if item.is_alive()]
