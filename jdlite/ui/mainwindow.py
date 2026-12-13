@@ -930,7 +930,7 @@ class MainWindow(QMainWindow):
             for uid in uids:
                 found = self.manager.lookup(uid)
                 if found:
-                    QDesktopServices.openUrl(QUrl(found[1].url))
+                    self._open_external(found[1].url, "the link")
                     break
         elif action == "open_captcha":
             self._open_captcha(uids[0])
@@ -1037,11 +1037,26 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ captcha
     def _open_in_browser(self, url: str) -> bool:
         """Manager opener: hand a challenge URL to the desktop browser."""
+        return self._open_external(url, "the captcha")
+
+    def _open_external(self, url: str, description: str) -> bool:
+        """Open a URL and show a visible reason when the desktop cannot.
+
+        QDesktopServices reports whether it started a desktop launcher.  A
+        browser that starts and then exits cannot be observed from here.
+        """
         try:
-            return bool(QDesktopServices.openUrl(QUrl(url)))
+            opened = bool(QDesktopServices.openUrl(QUrl(url)))
         except Exception as exc:  # a missing desktop integration must not break
-            log.warning("could not open a browser for the captcha: %s", exc)
-            return False
+            log.warning("could not open %s in the browser: %s", description, exc)
+            opened = False
+        if not opened:
+            shown = url if len(url) <= 120 else url[:117] + "..."
+            message = (f"Could not open {description} in the browser. "
+                       f"Open it yourself: {shown}")
+            self._log("warning", message)
+            self.statusBar().showMessage(message, 12000)
+        return opened
 
     def _toggle_captcha_dock(self) -> None:
         checked = self.actions["captchas"].isChecked()

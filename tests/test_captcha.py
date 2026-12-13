@@ -796,6 +796,33 @@ class CaptchaWindowTest(unittest.TestCase):
                 self.assertFalse(window.captcha_dock.isVisible())
                 self.assertIn("session=passed", server.last_challenge_cookie())
 
+    def test_window_browser_failure_is_visible(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              self._window(str(Path(tmp) / "downloads"),
+                           Path(tmp) / "config") as (window, _manager)):
+            url = "https://example.com/captcha?token=test"
+            with mock.patch("jdlite.ui.mainwindow.QDesktopServices.openUrl",
+                            return_value=False):
+                self.assertFalse(window._open_in_browser(url))
+            message = window.statusBar().currentMessage()
+            self.assertIn("Could not open the captcha", message)
+            self.assertIn(url, message)
+
+    def test_tree_browser_failure_is_visible(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              self._window(str(Path(tmp) / "downloads"),
+                           Path(tmp) / "config") as (window, manager)):
+            url = "https://example.com/link?token=tree"
+            package = manager.add_package("Tree browser")
+            link = manager.add_link(package, url=url, name="tree.bin")
+            self.assertIsNotNone(link)
+            with mock.patch("jdlite.ui.mainwindow.QDesktopServices.openUrl",
+                            return_value=False):
+                window._on_tree_action("open_browser", [link.uid])
+            message = window.statusBar().currentMessage()
+            self.assertIn("Could not open the link", message)
+            self.assertIn(url, message)
+
     def test_window_browser_opener_reaches_desktop_services(self):
         with (tempfile.TemporaryDirectory() as tmp,
               self._window(str(Path(tmp) / "downloads"),
