@@ -525,9 +525,19 @@ def _proxy_parts(proxy: str):
         return None
     if "://" not in proxy:
         proxy = "http://" + proxy
-    parts = urlsplit(proxy)
-    if not parts.hostname:
-        return None
+    try:
+        parts = urlsplit(proxy)
+        # Read the port now, so a bad proxy is reported before any connection.
+        parts.port
+        host = parts.hostname
+    except ValueError as exc:
+        raise HttpError(f"invalid proxy: {exc}") from exc
+    if parts.scheme.lower() not in ("http", "https"):
+        raise HttpError(f"unsupported proxy scheme: {parts.scheme or '(none)'}")
+    if not host:
+        # A nonempty proxy with no host must not fall back to a direct
+        # connection; that would silently bypass the configured proxy.
+        raise HttpError("invalid proxy: no host")
     return parts
 
 
@@ -634,14 +644,17 @@ def http_open(
     current = url
     origin: tuple[str, str, int] | None = None
     for _hop in range(max_redirects + 1):
-        parts = urlsplit(current)
-        scheme = parts.scheme.lower()
+        try:
+            parts = urlsplit(current)
+            scheme = parts.scheme.lower()
+            host = parts.hostname
+            port = parts.port or (443 if scheme == "https" else 80)
+        except ValueError as exc:
+            raise HttpError(f"invalid URL: {exc}") from exc
         if scheme not in ("http", "https"):
             raise HttpError(f"unsupported URL scheme: {parts.scheme or '(none)'}")
-        host = parts.hostname
         if not host:
             raise HttpError("URL has no host")
-        port = parts.port or (443 if scheme == "https" else 80)
         target = parts.path or "/"
         if parts.query:
             target += "?" + parts.query
@@ -693,7 +706,10 @@ def http_open(
                 except Exception:
                     pass
                 conn.close()
-                current = urljoin(current, location)
+                try:
+                    current = urljoin(current, location)
+                except ValueError as exc:
+                    raise HttpError(f"invalid redirect URL: {exc}") from exc
                 if raw.status == 303:
                     method = "GET"
                 continue
@@ -809,6 +825,15 @@ def probe_url(
                     if total is not None:
                         info.size = total
                     info.ranges = True
+                elif response.status == 416:
+                    total = _size_from_content_range(response.getheader("Content-Range"))
+                    if total == 0:
+                        # A range probe cannot ask for one byte of an empty
+                        # file, but the file itself is valid and downloadable.
+                        info.status = 200
+                        info.size = 0
+                        info.ranges = False
+                        info.error = ""
                 elif response.status == 200:
                     info.ranges = False
                 if not info.filename:
@@ -817,7 +842,7 @@ def probe_url(
                     info.content_type = (
                         (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
                     )
-                info.error = "" if response.status < 400 else f"HTTP {response.status}"
+                info.error = "" if info.status < 400 else f"HTTP {info.status}"
         except HttpError as exc:
             if not info.error:
                 info.error = str(exc)

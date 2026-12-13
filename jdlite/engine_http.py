@@ -121,8 +121,6 @@ class HttpJob(JobBase):
         try:
             info = self._probe()
             self._size = info.size
-            if info.size is not None and info.size == 0:
-                raise JobError("the server returned an empty file")
             self._etag = info.etag
             self._last_modified = info.last_modified
             name = info.filename or self.known_name or self.dest.name
@@ -210,6 +208,21 @@ class HttpJob(JobBase):
                         last_modified=response.getheader("Last-Modified") or "",
                         filename=self._filename(response),
                     )
+                if status == 416:
+                    # bytes=0-0 on an empty file is answered with 416 and a
+                    # zero total. Treat that as an empty file, not an error.
+                    from .net import _size_from_content_range
+
+                    total = _size_from_content_range(
+                        response.getheader("Content-Range"))
+                    if total == 0:
+                        return ProbeInfo(
+                            size=0,
+                            ranges=False,
+                            etag=response.getheader("ETag") or "",
+                            last_modified=response.getheader("Last-Modified") or "",
+                            filename=self._filename(response),
+                        )
                 if status in (403, 429, 503):
                     challenge = self._challenge_body(response, status)
                     if challenge is not None:

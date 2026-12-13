@@ -170,6 +170,48 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(probe.size, len(PAYLOAD))
             self.assertFalse(probe.ranges)
 
+    def test_probe_empty_file_is_online(self):
+        with LocalServer(b"") as server:
+            probe = net.probe_url(server.url("/empty.bin"))
+            self.assertTrue(probe.online)
+            self.assertEqual(probe.status, 200)
+            self.assertEqual(probe.size, 0)
+            self.assertFalse(probe.ranges)
+            self.assertEqual(probe.error, "")
+
+    def test_invalid_port_is_reported_not_raised(self):
+        for url in ("http://127.0.0.1:notaport/file",
+                    "http://127.0.0.1:99999/file",
+                    "http://[::1/file"):
+            with self.subTest(url=url):
+                probe = net.probe_url(url, timeout=1)
+                self.assertFalse(probe.online)
+                self.assertTrue(probe.error)
+                with self.assertRaises(net.HttpError):
+                    net.http_open(url, timeout=1).close()
+
+    def test_malformed_redirect_is_reported_not_raised(self):
+        with LocalServer(PAYLOAD, redirect_to="http://[::1") as server:
+            with self.assertRaises(net.HttpError):
+                net.http_open(server.url("/redirect-away"), timeout=2).close()
+            probe = net.probe_url(server.url("/redirect-away"), timeout=2)
+            self.assertFalse(probe.online)
+            self.assertIn("invalid redirect", probe.error)
+
+    def test_invalid_proxy_is_reported_not_raised(self):
+        probe = net.probe_url("http://127.0.0.1:9/file", timeout=1,
+                              proxy="http://127.0.0.1:notaport")
+        self.assertFalse(probe.online)
+        self.assertIn("invalid proxy", probe.error)
+        with self.assertRaises(net.HttpError):
+            net.http_open("http://127.0.0.1:9/file", timeout=1,
+                          proxy="http://127.0.0.1:notaport").close()
+        for proxy in ("socks5://127.0.0.1:1080", "http://", "http://:8080"):
+            with self.subTest(proxy=proxy):
+                with self.assertRaises(net.HttpError):
+                    net.http_open("http://127.0.0.1:9/file", timeout=1,
+                                  proxy=proxy).close()
+
 
 class HttpJobTest(unittest.TestCase):
     def _job(self, url, dest: Path, chunks: int = 4, limiter=None, **kwargs) -> HttpJob:
@@ -205,6 +247,15 @@ class HttpJobTest(unittest.TestCase):
             job = self._job(server.url("/norange.bin"), dest, chunks=4)
             job.run()
             self.assertEqual(sha(dest), PAYLOAD_HASH)
+
+    def test_empty_file_download(self):
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(b"") as server:
+            dest = Path(tmp) / "empty.bin"
+            job = self._job(server.url("/empty.bin"), dest, chunks=4)
+            result = job.run()
+            self.assertEqual(Path(result.path), dest)
+            self.assertEqual(dest.read_bytes(), b"")
+            self.assertFalse((Path(str(dest) + ".part")).exists())
 
     def test_redirect(self):
         with tempfile.TemporaryDirectory() as tmp, LocalServer(PAYLOAD) as server:
