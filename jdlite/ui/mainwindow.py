@@ -14,6 +14,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
     QDockWidget,
     QFileDialog,
     QFrame,
@@ -66,6 +67,30 @@ from .tray import Tray
 from .widgets import InfoLabel, SpeedGraph
 
 log = logging.getLogger(__name__)
+
+
+def _ask_name(parent: QWidget, title: str, label: str, text: str) -> str | None:
+    """Ask for a new name in a field wide enough to show the current one.
+
+    ``QInputDialog.getText`` keeps a fixed hint width, so a long file name is
+    cut off.  Size the field to the pre-filled text, but keep the dialog on
+    the screen for very long names.
+    """
+    dialog = QInputDialog(parent)
+    dialog.setWindowTitle(title)
+    dialog.setLabelText(label)
+    dialog.setTextValue(text)
+    edit = dialog.findChild(QLineEdit)
+    if edit is not None:
+        width = edit.fontMetrics().horizontalAdvance(text) + 40
+        screen = parent.screen() if parent is not None else QApplication.primaryScreen()
+        if screen is not None:
+            width = min(width, screen.availableGeometry().width() - 180)
+        edit.setMinimumWidth(max(320, width))
+    accepted = dialog.exec() == QDialog.DialogCode.Accepted
+    name = dialog.textValue()
+    dialog.deleteLater()
+    return name if accepted else None
 
 
 class MainWindow(QMainWindow):
@@ -747,9 +772,8 @@ class MainWindow(QMainWindow):
         if found is None:
             return
         _package, link = found
-        name, ok = QInputDialog.getText(self, "Rename file", "File name:",
-                                        text=link.display_name)
-        if ok and name.strip():
+        name = _ask_name(self, "Rename file", "File name:", link.display_name)
+        if name and name.strip():
             self.grabber.rename_link(uid, name.strip())
 
     def _prompt_quality(self, link) -> dict | None:
@@ -891,8 +915,8 @@ class MainWindow(QMainWindow):
         package = self.manager.find_package(package_uid)
         if package is None:
             return
-        name, ok = QInputDialog.getText(self, "Rename package", "Package name:", text=package.name)
-        if ok and name.strip():
+        name = _ask_name(self, "Rename package", "Package name:", package.name)
+        if name and name.strip():
             self.manager.rename_package(package_uid, name.strip())
 
     def _rename_file(self, uid: str) -> None:
@@ -900,9 +924,8 @@ class MainWindow(QMainWindow):
         if found is None:
             return
         link = found[1]
-        name, ok = QInputDialog.getText(self, "Rename file", "File name:",
-                                        text=link.display_name)
-        if not ok or not name.strip():
+        name = _ask_name(self, "Rename file", "File name:", link.display_name)
+        if not name or not name.strip():
             return
         if name.strip() == link.display_name:
             return
