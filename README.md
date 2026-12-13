@@ -372,6 +372,7 @@ LinkGrabber's view controls.
 | `~/.config/jdlite/settings.json` | application settings |
 | `~/.config/jdlite/downloads.json` | packages, links, states, partial progress |
 | `~/.config/jdlite/grabber.json` | grabbed packages and links waiting in the LinkGrabber |
+| `~/.config/jdlite/grabber.json.bak` | previous grabbed state, kept for recovery |
 | `~/.config/jdlite/accounts.json` | host accounts (obfuscated if no keyring) |
 | `~/.config/jdlite/schedule.json` | scheduler tasks |
 | `~/.config/jdlite/ui.json` | window layout |
@@ -381,7 +382,14 @@ LinkGrabber's view controls.
 `grabber.json` holds the waiting LinkGrabber packages and links. **Clear
 LinkGrabber** removes them from that file as well. Session
 cookies stay in memory, as they do for the download queue, and are never
-written to this file.
+written to this file. A normal save keeps the previous file as
+`grabber.json.bak`, but an empty present file never replaces a non-empty backup.
+If a background save would replace a non-empty file with an empty one, it
+refuses; only an explicit clear or remove may write the empty list. Saves use a
+temporary file and rename, so an interrupted write cannot truncate the current
+file. A generation check and a lock refuse stale writes from a second loaded
+instance. To recover the backup by hand, stop JDLite and copy
+`grabber.json.bak` over `grabber.json`.
 
 ## How it works
 
@@ -435,15 +443,33 @@ become unverified on the next start instead of staying silently accepted.
 
 ```bash
 PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 55 extraction tests
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests         # 431 tests
+TMP=$(mktemp -d)
+XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" \
+XDG_DATA_HOME="$TMP/data" PYTHONPATH=. \
+    python3 -m unittest discover -s tests -t tests                 # 447 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
+PYTHONPATH=. python3 tests/ui_desktop.py tray                 # real tray host
+JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \
+    python3 tests/persistence_live.py seed                     # 4 packages, 84 links
+JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \
+    python3 tests/persistence_live.py quit                     # close-to-tray + quit
+JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \
+    python3 tests/persistence_live.py restart                  # stays running
+# The Xvfb browser modes use a temporary xdg-open recorder; no real browser opens.
+xvfb-run -a env -u DBUS_SESSION_BUS_ADDRESS QT_QPA_PLATFORM=xcb \
+    env PYTHONPATH=. python3 tests/ui_desktop.py no-tray      # no tray host
+xvfb-run -a env -u DBUS_SESSION_BUS_ADDRESS QT_QPA_PLATFORM=xcb \
+    env PYTHONPATH=. python3 tests/ui_desktop.py browser-ok    # test xdg-open
+xvfb-run -a env -u DBUS_SESSION_BUS_ADDRESS QT_QPA_PLATFORM=xcb \
+    env PYTHONPATH=. python3 tests/ui_desktop.py browser-fail  # failure shown
 ```
 
 The suite covers the HTTP engine (multi-connection, redirects, pause/resume,
 resume integrity for truncated/zero-filled/healthy parts, 404s, servers without
-range support), the analyser (page crawling, player-config and nested
-embedded-iframe scraping, containers, unreachable hosts, and a nameless `ts`
-video source taking its package folder's filename), the full yt-dlp
+range support, empty files, and invalid URL or proxy values), the analyser
+(page crawling, player-config and nested embedded-iframe scraping, containers,
+unreachable hosts, and a nameless `ts` video source taking its package folder's
+filename), the full yt-dlp
 extractor registry (inventory, exact URL matching and the
 binary-only inventory fallback), extractor-matched roots and page links with their
 crawler fallback (including an extractor-owned article that must not become a
@@ -462,7 +488,12 @@ yt-dlp page probe (unlisted-page routing, cache
 reuse, container/crawled/default-page link routing, asset skipping, media-link
 priority, no-links status restoration, negative-cache reuse, binary-change
 cache invalidation, non-media JSON, generic-page rejection, crawler/direct-file
-fallback, playlist expansion, per-grab bound), the yt-dlp job (progress parsing and errors, extensionless output naming, stale-output rejection and concurrent stem reservation, using a fake binary), the quality picker (stream rows and selectors, MP4 assembly, the MKV fallback, and grabber/queue picks that update the name, size and path), archive extraction (7z, RAR3, RAR5, hardlinks, traversal refusal, the
+fallback, playlist expansion, per-grab bound), the tray menu actions and
+notification wiring, and the no-tray fallback. The live desktop script exercises
+the real tray icon and menu (clipboard toggle, real download pause/resume,
+show/hide, close-to-tray, session-bus notification and quit), and real
+QDesktopServices browser hand-off (recorded URL and visible failure from both
+the captcha opener and the tree open action). The suite covers the yt-dlp job (progress parsing and errors, extensionless output naming, stale-output rejection and concurrent stem reservation, using a fake binary), the quality picker (stream rows and selectors, MP4 assembly, the MKV fallback, and grabber/queue picks that update the name, size and path), archive extraction (7z, RAR3, RAR5, hardlinks, traversal refusal, the
 solid-RAR message, a real three-volume RAR set and a generated split-7z set
 through the external tools, a live three-volume RAR download through the HTTP
 engine and UI covering the waiting state, extraction, deletion, notification
@@ -476,7 +507,9 @@ queued file that is kept and reprocessed through MainWindow, and a real
 LinkGrabber end-to-end run that adds one new link, skips a known link and moves
 the file), the model, the **Add container** panel button and File menu picker
 with real local files and their shared `.pls` filter, its cancel, empty-file and
-unreadable-file paths, and the single-instance socket. LinkCrawler-rule tests cover rule
+unreadable-file paths, the LinkGrabber's empty-save guard, backup, stale-writer
+and interrupted-save handling, and the single-instance socket (including a forwarded
+message split across two reads and an oversized message). LinkCrawler-rule tests cover rule
 validation and first-match ordering (including overlapping rules, emitted media
 candidates, host/name refresh and page links rewritten before the media
 filter), malformed regex/absolute-replacement handling, header parsing and
