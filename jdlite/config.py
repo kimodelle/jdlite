@@ -149,6 +149,7 @@ class Settings:
     reconnect_after_errors: int = 0
 
     # LinkGrabber
+    folder_watch_dir: str = ""
     clipboard_monitor: bool = True
     clipboard_auto_start: bool = False
     auto_move_extensions: list[str] = field(default_factory=list)

@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -180,6 +181,33 @@ class SettingsDialog(QDialog):
 
         # ---------------------------------------------------------- linkgrabber
         form = QFormLayout()
+        self.folder_watch_dir = QLineEdit(settings.folder_watch_dir)
+        self.folder_watch_dir.setPlaceholderText(
+            "Empty = FolderWatch off")
+        self.folder_watch_dir.setClearButtonEnabled(True)
+        self.folder_watch_dir.setToolTip(
+            "Watch one folder for .txt, .html, .m3u, .url and .json files. "
+            "A file is read after it stops changing. Its links go to the "
+            "LinkGrabber, then the file moves to processed/ or error/.")
+        watch_browse = QPushButton("Browse…")
+        watch_browse.clicked.connect(self._browse_folder_watch)
+        watch_row = QHBoxLayout()
+        watch_row.setContentsMargins(0, 0, 0, 0)
+        watch_row.addWidget(self.folder_watch_dir, 1)
+        watch_row.addWidget(watch_browse)
+        watch_holder = QWidget()
+        watch_holder.setLayout(watch_row)
+        form.addRow("FolderWatch folder", watch_holder)
+        watch_hint = QLabel(
+            "The folder is checked every second. Existing files are also "
+            "picked up; a file must stay unchanged for two seconds. Files up "
+            "to 8 MiB are read. Processed and error subfolders are created "
+            "when needed.")
+        watch_hint.setWordWrap(True)
+        watch_hint.setProperty("dim", True)
+        form.addRow("", watch_hint)
+        form.addRow(QLabel(""))
+
         self.probe_links = _check("Check size and availability while grabbing",
                                   settings.probe_links)
         self.grab_all_page_links = _check(
@@ -356,6 +384,12 @@ class SettingsDialog(QDialog):
         if path:
             self.extract_target_dir.setText(path)
 
+    def _browse_folder_watch(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "FolderWatch folder", self.folder_watch_dir.text())
+        if path:
+            self.folder_watch_dir.setText(path)
+
     def _browse_ytdlp(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select the yt-dlp binary", "/usr/bin")
         if path:
@@ -408,6 +442,14 @@ class SettingsDialog(QDialog):
         updated.proxy = self.proxy.text().strip()
         updated.user_agent = self.user_agent.text().strip() or updated.user_agent
 
+        watch_folder = self.folder_watch_dir.text().strip()
+        if watch_folder and not Path(watch_folder).expanduser().is_dir():
+            QMessageBox.warning(
+                self, "FolderWatch folder",
+                "Choose an existing folder, or clear the field to turn "
+                "FolderWatch off.")
+            return
+        updated.folder_watch_dir = watch_folder
         updated.probe_links = self.probe_links.isChecked()
         updated.grab_all_page_links = self.grab_all_page_links.isChecked()
         updated.expand_playlists = self.expand_playlists.isChecked()

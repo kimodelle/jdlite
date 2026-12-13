@@ -64,7 +64,7 @@ not application features for this Linux-only project and are not compared.
 | UI themes | Implemented | Auto follows the desktop palette; dark and light are built in; change live in Settings or override with `--theme`. |
 | Reconnect script hook | Implemented | Runs a user reconnect script after a configured number of consecutive errors, in a background thread with a 60 s timeout, and logs the result. The hook only; JDLite does not control the router itself. |
 | Click'n'Load local endpoint | Not implemented | No local HTTP server or Click'n'Load endpoint. Add links by paste, drag & drop, command line or container file. |
-| FolderWatch | Not implemented | No watched-folder monitoring. |
+| FolderWatch | Partial | Watches one configured folder for `.txt`, `.html`, `.m3u`, `.url` and `.json` files. It waits for each file to stop changing, adds only links not already in the LinkGrabber or queue, and moves the file to `processed/` or `error/`. Files are limited to 8 MiB. Not recursive; no other container types. |
 | Event Scripter | Not implemented | No event hooks or user scripts on grab or download events. |
 | UI translations / localization | Not implemented | UI strings are English; no translation catalogs, locale switch or right-to-left layout. |
 | DLC / CCF / RSDF containers | Not implemented | No parser for DLC, CCF or RSDF containers; only plain-text containers. |
@@ -357,7 +357,7 @@ Shortcuts: `Ctrl+N` add, `Ctrl+R` start, `Ctrl+P` pause, `Ctrl+T` stop,
 
 Settings cover the download folder, package subfolders, concurrency, chunks per
 file, per-host limit, retries, timeout, speed limit, proxy, user agent, theme
-(desktop / dark / light), clipboard behaviour, tray behaviour, the yt-dlp
+(desktop / dark / light), FolderWatch folder, clipboard behaviour, tray behaviour, the yt-dlp
 binary, full-extractor link recognition, the opt-in yt-dlp page probe and
 browser cookies, page crawling, extraction and the reconnect script. Packagizer
 rules, LinkCrawler rules, permanent LinkGrabber filters and saved views live in
@@ -394,6 +394,7 @@ jdlite/
   ytdlp_registry.py yt-dlp's extractor inventory and per-URL matching
   extractor.py      link analysis: probes, page crawling, containers, playlists
   crawler_rules.py  ordered LinkCrawler URL rewrites and request headers
+  folderwatch.py    one-folder stable-container watcher and mover
   grabber.py        LinkGrabber model between the analyser and the UI
   net.py            redirect/cookie aware HTTP client, probes, token bucket
   accounts.py       host accounts + keyring
@@ -434,7 +435,7 @@ become unverified on the next start instead of staying silently accepted.
 
 ```bash
 PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 54 extraction tests
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests         # 403 tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests         # 420 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 
@@ -466,8 +467,12 @@ solid-RAR message, a real three-volume RAR set and a generated split-7z set
 through the external tools, a live three-volume RAR download through the HTTP
 engine and UI covering the waiting state, extraction, deletion, notification
 and rendered rows, and a live corrupt-RAR download covering the single failure
-notification, red rows and kept archive), the scheduler,
-the model and the single-instance socket. LinkCrawler-rule tests cover rule
+notification, red rows and kept archive), the scheduler, FolderWatch
+(extension filtering, the stable-file delay and reset, duplicate filtering,
+the busy-grab duplicate race, processed/error moves, move failures, name
+collisions, size/read errors, no link truncation, folder validation, the
+settings field, and a real LinkGrabber end-to-end run that adds one new link,
+skips a known link and moves the file), the model and the single-instance socket. LinkCrawler-rule tests cover rule
 validation and first-match ordering (including overlapping rules, emitted media
 candidates, host/name refresh and page links rewritten before the media
 filter), malformed regex/absolute-replacement handling, header parsing and

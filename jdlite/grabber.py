@@ -228,6 +228,10 @@ class LinkGrabber(QObject):
     def link_count(self) -> int:
         return sum(len(package.links) for package in self.packages)
 
+    def urls(self) -> set[str]:
+        """URLs already waiting in the LinkGrabber."""
+        return {link.url for package in self.packages for link in package.links}
+
     def add_urls(self, urls: list[str]) -> int:
         cleaned = [url.strip() for url in urls if url and url.strip()]
         if not cleaned:
