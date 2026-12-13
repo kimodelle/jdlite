@@ -66,9 +66,14 @@ class FolderWatchTest(unittest.TestCase):
                stable: float = 0.0, clock: ManualClock | None = None):
         submitted: list[list[str]] = []
         messages: list[tuple[str, str]] = []
+
+        def submit(urls: list[str], delivered) -> None:
+            submitted.append(urls)
+            delivered()
+
         watch = FolderWatch(
             known_urls=lambda: set(known or set()),
-            submit=submitted.append,
+            submit=submit,
             logger=lambda level, message: messages.append((level, message)),
             stable_seconds=stable,
             clock=clock or ManualClock(),
@@ -123,6 +128,62 @@ class FolderWatchTest(unittest.TestCase):
                 watch.scan()
                 self.assertEqual(submitted, [["https://example.com/two"]])
                 self.assertTrue((folder / "processed" / "links.txt").is_file())
+            finally:
+                watch.stop()
+                watch.deleteLater()
+
+    def test_changed_queued_file_is_kept_and_reprocessed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "watch"
+            folder.mkdir()
+            source = folder / "links.txt"
+            source.write_text("https://example.com/old\n", encoding="utf-8")
+            os.utime(source, ns=(1_000_000_000, 1_000_000_000))
+            submitted: list[list[str]] = []
+            deliveries = []
+            messages: list[tuple[str, str]] = []
+
+            def submit(urls: list[str], delivered) -> None:
+                submitted.append(urls)
+                deliveries.append(delivered)
+
+            watch = FolderWatch(
+                submit=submit,
+                logger=lambda level, message: messages.append((level, message)),
+                stable_seconds=0,
+                clock=ManualClock(),
+                scan_interval_ms=100000,
+            )
+            error = watch.set_folder(str(folder))
+            self.assertEqual(error, "")
+            try:
+                watch.scan()
+                self.assertEqual(submitted, [["https://example.com/old"]])
+                self.assertTrue(source.is_file())
+
+                source.write_text("https://example.com/new\n", encoding="utf-8")
+                os.utime(source, ns=(2_000_000_000, 2_000_000_000))
+                deliveries[0]()
+                deliveries[0]()
+
+                self.assertTrue(source.is_file())
+                self.assertFalse((folder / "processed" / "links.txt").exists())
+                self.assertIn("changed while queued", messages[-1][1])
+
+                watch.scan()
+                watch.scan()
+                self.assertEqual(submitted, [
+                    ["https://example.com/old"],
+                    ["https://example.com/new"],
+                ])
+                self.assertTrue(source.is_file())
+
+                deliveries[1]()
+                self.assertFalse(source.exists())
+                processed = folder / "processed" / "links.txt"
+                self.assertTrue(processed.is_file())
+                self.assertIn("https://example.com/new",
+                              processed.read_text(encoding="utf-8"))
             finally:
                 watch.stop()
                 watch.deleteLater()
@@ -337,15 +398,23 @@ class FolderWatchTest(unittest.TestCase):
                     lambda urls, focus=True: submitted.extend(urls))
                 window._folder_watch.scan()
                 self.assertEqual(submitted, ["https://example.com/new"])
+                self.assertTrue(source.is_file())
+                self.assertFalse(
+                    (folder / "processed" / "links.txt").exists())
+
+                grabber.packages.append(GrabPackage(
+                    key="new",
+                    name="New",
+                    links=[GrabLink(url="https://example.com/new")],
+                ))
+                window._on_grab_finished(1)
                 self.assertTrue(
                     (folder / "processed" / "links.txt").is_file())
 
                 # A queued URL can become known while a grab is running.
-                window._folder_watch_active = False
-                window._folder_watch_current = []
                 window.grabber._busy = True
-                window._queue_folder_watch_urls(
-                    ["https://example.com/race"])
+                window._folder_watch_queue.enqueue(
+                    ["https://example.com/race"], lambda: None)
                 self.assertEqual(submitted, ["https://example.com/new"])
                 grabber.packages.append(GrabPackage(
                     key="race",
@@ -353,8 +422,120 @@ class FolderWatchTest(unittest.TestCase):
                     links=[GrabLink(url="https://example.com/race")],
                 ))
                 window.grabber._busy = False
-                window._drain_folder_watch_urls()
+                window._folder_watch_queue.drain()
                 self.assertEqual(submitted, ["https://example.com/new"])
+
+    def test_queued_file_stays_in_the_watch_folder_when_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "watch"
+            folder.mkdir()
+            source = folder / "links.txt"
+            url = "https://example.com/queued"
+            source.write_text(f"{url}\n", encoding="utf-8")
+            submitted: list[str] = []
+
+            with self._main_window(tmp, folder, fast=True) as (window, grabber):
+                window._analyze = (
+                    lambda urls, focus=True: submitted.extend(urls))
+                grabber._busy = True
+                window._folder_watch.scan()
+
+                self.assertEqual(submitted, [])
+                self.assertEqual(
+                    window._folder_watch_queue.pending_urls(), {url})
+                self.assertTrue(source.is_file())
+                self.assertFalse(
+                    (folder / "processed" / "links.txt").exists())
+
+                window._really_quit = True
+                window.close()
+
+                self.assertEqual(window._folder_watch_queue.pending_urls(), set())
+                self.assertFalse(window._folder_watch_queue.active)
+                self.assertTrue(source.is_file())
+                self.assertFalse(
+                    (folder / "processed" / "links.txt").exists())
+
+            # A later watcher, or the next start, can process the saved file.
+            watch, recovered, _messages = self._watch(folder)
+            try:
+                watch.scan()
+                self.assertEqual(recovered, [[url]])
+                self.assertFalse(source.exists())
+                self.assertTrue(
+                    (folder / "processed" / "links.txt").is_file())
+            finally:
+                watch.stop()
+                watch.deleteLater()
+
+    def test_changed_file_is_reprocessed_after_the_grabber_finishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "watch"
+            folder.mkdir()
+            source = folder / "links.txt"
+            source.write_text("https://example.com/old\n", encoding="utf-8")
+            submitted: list[str] = []
+
+            with self._main_window(tmp, folder, fast=True) as (window, grabber):
+                window._analyze = (
+                    lambda urls, focus=True: submitted.extend(urls))
+                window._folder_watch.scan()
+                self.assertEqual(submitted, ["https://example.com/old"])
+                self.assertTrue(source.is_file())
+
+                source.write_text("https://example.com/new\n", encoding="utf-8")
+                grabber.packages.append(GrabPackage(
+                    key="old",
+                    name="Old",
+                    links=[GrabLink(url="https://example.com/old")],
+                ))
+                window._on_grab_finished(1)
+
+                self.assertTrue(source.is_file())
+                self.assertFalse(
+                    (folder / "processed" / "links.txt").exists())
+
+                window._folder_watch.scan()
+                window._folder_watch.scan()
+                self.assertEqual(submitted, [
+                    "https://example.com/old",
+                    "https://example.com/new",
+                ])
+                grabber.packages.append(GrabPackage(
+                    key="new",
+                    name="New",
+                    links=[GrabLink(url="https://example.com/new")],
+                ))
+                window._on_grab_finished(1)
+
+                self.assertFalse(source.exists())
+                self.assertTrue(
+                    (folder / "processed" / "links.txt").is_file())
+
+    def test_file_stays_when_the_app_closes_during_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "watch"
+            folder.mkdir()
+            source = folder / "links.txt"
+            source.write_text("https://example.com/active\n", encoding="utf-8")
+            submitted: list[str] = []
+
+            with self._main_window(tmp, folder, fast=True) as (window, _grabber):
+                window._analyze = (
+                    lambda urls, focus=True: submitted.extend(urls))
+                window._folder_watch.scan()
+
+                self.assertEqual(submitted, ["https://example.com/active"])
+                self.assertTrue(source.is_file())
+                self.assertFalse(
+                    (folder / "processed" / "links.txt").exists())
+
+                window._really_quit = True
+                window.close()
+
+                self.assertTrue(source.is_file())
+                self.assertFalse(
+                    (folder / "processed" / "links.txt").exists())
 
     def _wait_for(self, predicate, label: str, timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout
@@ -386,9 +567,9 @@ class FolderWatchTest(unittest.TestCase):
                 real_watch_submit = window._folder_watch._submit
                 real_add_urls = grabber.add_urls
 
-                def record_watch(urls: list[str]) -> None:
+                def record_watch(urls: list[str], delivered) -> None:
                     watcher_submitted.append(list(urls))
-                    real_watch_submit(urls)
+                    real_watch_submit(urls, delivered)
 
                 def record_add(urls: list[str]) -> int:
                     submitted.append(list(urls))

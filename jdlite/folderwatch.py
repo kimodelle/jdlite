@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -27,7 +28,8 @@ STABLE_SECONDS = 2.0
 SCAN_INTERVAL_MS = 1000
 
 KnownUrls = Callable[[], set[str]]
-SubmitLinks = Callable[[list[str]], None]
+Delivery = Callable[[], None]
+SubmitLinks = Callable[[list[str], Delivery], None]
 Logger = Callable[[str, str], None]
 
 
@@ -55,6 +57,93 @@ def fresh_urls(urls: list[str], known: set[str]) -> list[str]:
     return [url for url in urls if url not in known]
 
 
+@dataclass
+class _FolderWatchBatch:
+    urls: list[str]
+    delivered: Delivery
+
+
+class FolderWatchQueue:
+    """Hold FolderWatch batches until the LinkGrabber can take them."""
+
+    def __init__(
+        self,
+        *,
+        is_busy: Callable[[], bool],
+        submit: Callable[[list[str]], None],
+        accepted_urls: KnownUrls,
+        logger: Logger,
+    ) -> None:
+        self._is_busy = is_busy
+        self._submit = submit
+        self._accepted_urls = accepted_urls
+        self._logger = logger
+        self._queue: list[_FolderWatchBatch] = []
+        self._active: _FolderWatchBatch | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._active is not None
+
+    def pending_urls(self) -> set[str]:
+        pending: set[str] = set()
+        if self._active is not None:
+            pending.update(self._active.urls)
+        for batch in self._queue:
+            pending.update(batch.urls)
+        return pending
+
+    def enqueue(self, urls: list[str], delivered: Delivery) -> None:
+        pending = self.pending_urls()
+        fresh = [url for url in urls if url not in pending]
+        if not fresh:
+            delivered()
+            return
+        self._queue.append(_FolderWatchBatch(fresh, delivered))
+        self.drain()
+
+    def drain(self) -> None:
+        while self._active is None and self._queue:
+            if self._is_busy():
+                return
+            batch = self._queue.pop(0)
+            # A URL can enter the LinkGrabber while this batch waits.
+            known = self._accepted_urls() | self.pending_urls()
+            fresh = [url for url in batch.urls if url not in known]
+            if not fresh:
+                batch.delivered()
+                continue
+            batch.urls = fresh
+            self._active = batch
+            try:
+                self._submit(fresh)
+            except Exception as exc:
+                self._active = None
+                self._logger(
+                    "error", f"FolderWatch: could not start analysis: {exc}")
+                continue
+            return
+
+    def finish(self) -> None:
+        batch = self._active
+        if batch is not None:
+            accepted = self._accepted_urls()
+            self._active = None
+            if set(batch.urls).issubset(accepted):
+                batch.delivered()
+            else:
+                self._logger(
+                    "warning",
+                    "FolderWatch: links did not reach the LinkGrabber; "
+                    "the file stays in the watched folder until the next start",
+                )
+        self.drain()
+
+    def clear(self) -> None:
+        self._queue.clear()
+        self._active = None
+
+
 class FolderWatch(QObject):
     """Watch one folder and hand stable container files to the LinkGrabber."""
 
@@ -71,7 +160,7 @@ class FolderWatch(QObject):
     ) -> None:
         super().__init__(parent)
         self._known_urls = known_urls or (lambda: set())
-        self._submit = submit or (lambda _urls: None)
+        self._submit = submit or (lambda _urls, delivered: delivered())
         self._logger = logger or (lambda _level, _message: None)
         self._stable_seconds = max(0.0, float(stable_seconds))
         self._clock = clock
@@ -134,11 +223,9 @@ class FolderWatch(QObject):
             if path.suffix.lower() not in FOLDER_WATCH_EXTENSIONS:
                 continue
             current.add(path)
-            try:
-                stat = path.stat()
-            except OSError:
+            signature = self._signature(path)
+            if signature is None:
                 continue
-            signature = (stat.st_size, stat.st_mtime_ns)
             now = self._clock()
             pending = self._pending.get(path)
             if pending is None or pending[0] != signature:
@@ -149,7 +236,7 @@ class FolderWatch(QObject):
             if now - pending[1] < self._stable_seconds:
                 continue
             self._emitted.add(path)
-            self._process(path)
+            self._process(path, signature)
 
         for path in list(self._pending):
             if path not in current:
@@ -181,7 +268,15 @@ class FolderWatch(QObject):
         self._folder = None
         self._timer.stop()
 
-    def _process(self, path: Path) -> None:
+    @staticmethod
+    def _signature(path: Path) -> tuple[int, int] | None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_size, stat.st_mtime_ns
+
+    def _process(self, path: Path, signature: tuple[int, int]) -> None:
         urls, error = read_container(path)
         if error:
             self._message("warning", f"FolderWatch: {error}")
@@ -197,16 +292,41 @@ class FolderWatch(QObject):
             self._message("info", f"FolderWatch: {path.name} has no new links")
             self._move_or_report(path, PROCESSED_DIR)
             return
+        delivered = False
+
+        def deliver() -> None:
+            nonlocal delivered
+            if delivered:
+                return
+            delivered = True
+            current = self._signature(path)
+            if current != signature:
+                # The old links are already handled, but this path now holds
+                # different contents.  Leave it for a fresh stable-file scan.
+                self._pending.pop(path, None)
+                self._emitted.discard(path)
+                self._message(
+                    "warning",
+                    f"FolderWatch: {path.name} changed while queued; "
+                    "processing the new contents instead",
+                )
+                return
+            self._message("info", f"FolderWatch: added {len(new)} link(s) from "
+                                  f"{path.name}")
+            self._move_or_report(path, PROCESSED_DIR)
+
         try:
-            self._submit(new)
+            self._submit(new, deliver)
         except Exception as exc:
             self._message("error", f"FolderWatch: could not add links from "
                                   f"{path.name}: {exc}")
             self._move_or_report(path, ERROR_DIR)
             return
-        self._message("info", f"FolderWatch: added {len(new)} link(s) from "
-                              f"{path.name}")
-        self._move_or_report(path, PROCESSED_DIR)
+        if not delivered:
+            # The file stays in the watched folder until the LinkGrabber takes
+            # these links, so a close before then cannot lose them.
+            self._message("info", f"FolderWatch: queued {len(new)} link(s) from "
+                                  f"{path.name}")
 
     def _move_or_report(self, path: Path, subdir: str) -> bool:
         if self._move(path, subdir):
@@ -259,6 +379,7 @@ __all__ = [
     "ERROR_DIR",
     "FOLDER_WATCH_EXTENSIONS",
     "FolderWatch",
+    "FolderWatchQueue",
     "MAX_FILE_BYTES",
     "PROCESSED_DIR",
     "fresh_urls",

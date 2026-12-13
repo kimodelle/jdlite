@@ -43,7 +43,7 @@ from ..archive import missing_tool_packages
 from ..config import APP_TITLE, APP_VERSION, UI_FILE, Settings, config_dir, save_settings
 from ..engine_ytdlp import find_ytdlp
 from ..extractor import extract_urls_from_text
-from ..folderwatch import FolderWatch
+from ..folderwatch import FolderWatch, FolderWatchQueue
 from ..icons import app_icon, clear_cache, icon
 from ..manager import DownloadManager
 from ..grabber import LinkGrabber
@@ -119,13 +119,16 @@ class MainWindow(QMainWindow):
         self._captcha_pinned = False
         self._action_icons: dict[str, str] = {}
         self._tray: Tray | None = None
-        self._folder_watch_queue: list[list[str]] = []
-        self._folder_watch_pending: set[str] = set()
-        self._folder_watch_active = False
-        self._folder_watch_current: list[str] = []
+        self._folder_watch_queue = FolderWatchQueue(
+            is_busy=lambda: self.grabber.busy,
+            submit=lambda urls: self._analyze(urls, focus=False),
+            accepted_urls=lambda: (self.grabber.urls()
+                                   | self.manager.urls_in_queue()),
+            logger=self._log,
+        )
         self._folder_watch = FolderWatch(
             known_urls=self._folder_watch_known,
-            submit=self._queue_folder_watch_urls,
+            submit=self._folder_watch_queue.enqueue,
             logger=self._log,
             parent=self,
         )
@@ -703,52 +706,20 @@ class MainWindow(QMainWindow):
     def _folder_watch_known(self) -> set[str]:
         return (self.grabber.urls()
                 | self.manager.urls_in_queue()
-                | self._folder_watch_pending)
-
-    def _queue_folder_watch_urls(self, urls: list[str]) -> None:
-        fresh = [url for url in urls if url not in self._folder_watch_pending]
-        if not fresh:
-            return
-        self._folder_watch_pending.update(fresh)
-        self._folder_watch_queue.append(fresh)
-        self._drain_folder_watch_urls()
-
-    def _drain_folder_watch_urls(self) -> None:
-        while not self._folder_watch_active and self._folder_watch_queue:
-            if self.grabber.busy:
-                return
-            urls = self._folder_watch_queue.pop(0)
-            # The queue waits while a grab is running.  A URL can enter the
-            # LinkGrabber during that wait, so check once more at the hand-off.
-            known = (self.grabber.urls()
-                     | self.manager.urls_in_queue()
-                     | (self._folder_watch_pending - set(urls)))
-            fresh = [url for url in urls if url not in known]
-            self._folder_watch_pending.difference_update(urls)
-            if not fresh:
-                continue
-            self._folder_watch_pending.update(fresh)
-            self._folder_watch_active = True
-            self._folder_watch_current = fresh
-            try:
-                self._analyze(fresh, focus=False)
-            except Exception as exc:
-                self._folder_watch_active = False
-                self._folder_watch_current = []
-                self._folder_watch_pending.difference_update(fresh)
-                self._log("error", f"FolderWatch: could not start analysis: {exc}")
-                QTimer.singleShot(0, self._drain_folder_watch_urls)
-            return
+                | self._folder_watch_queue.pending_urls())
 
     def _apply_folder_watch(self) -> None:
         before = self._folder_watch.folder
         error = self._folder_watch.set_folder(self.settings.folder_watch_dir)
+        after = self._folder_watch.folder
         if error:
+            if after != before:
+                self._folder_watch_queue.clear()
             self._log("warning", error)
             return
-        after = self._folder_watch.folder
         if after == before:
             return
+        self._folder_watch_queue.clear()
         if after:
             self._log("info", f"FolderWatch: watching {after}")
         else:
@@ -773,11 +744,7 @@ class MainWindow(QMainWindow):
         # bypass the allowlist or a permanent filter.
         if count and added and self.settings.clipboard_auto_start:
             self._move_grabbed(added, focus=False, automatic=True)
-        if self._folder_watch_active:
-            self._folder_watch_pending.difference_update(self._folder_watch_current)
-            self._folder_watch_current = []
-            self._folder_watch_active = False
-        self._drain_folder_watch_urls()
+        self._folder_watch_queue.finish()
 
     def _move_grabbed(self, uids: set[str] | None = None, focus: bool = True,
                       automatic: bool = False) -> None:
@@ -1381,8 +1348,6 @@ class MainWindow(QMainWindow):
         self._clipboard_source.stop()
         self._folder_watch.stop()
         self._folder_watch_queue.clear()
-        self._folder_watch_pending.clear()
-        self._folder_watch_active = False
         self.grabber.stop()
         self.manager.shutdown()
         self._teardown_tray()
