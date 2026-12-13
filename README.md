@@ -26,42 +26,62 @@ to print the installed version.
 - **MKV fallback.** If MP4 cannot hold a stream's codec, the download retries
   once as MKV instead of failing.
 
-## Features
+## JDownloader parity list
 
-| JDLite | JDownloader equivalent |
-|---|---|
-| LinkGrabber tab: analyse pasted links, sizes, availability, package per page | LinkGrabber with link checking |
-| Packagizer-style rules: ordered URL/file-name regex matches, rename, package name, folder, comment and stop-after-rule | Packagizer |
-| LinkCrawler rules: ordered URL regex rules that rewrite matching links with capture groups and add custom request headers; the first match wins, the headers reach page checks, yt-dlp metadata and downloads, and JDLite's HTTP client drops them on cross-origin redirects | LinkCrawler rules (local subset) |
-| Permanent LinkGrabber filters (text/regex) with **Show filtered** restore, plus saved views (text/regex, show/hide matches) | LinkGrabber filters/views |
-| Automatic move to Downloads for completed grabs, optionally restricted to a case-insensitive extension allowlist (e.g. `mp4, pdf`; empty moves all); permanent filters still apply and non-matching links stay in the LinkGrabber | Automatic LinkGrabber move with file-type restriction |
-| Merge selected LinkGrabber packages when effective folders agree (conflicts refused), per-package download folder, pre-download file rename | Merge packages, download paths, rename |
-| Packages + links tree, per-row progress bars, speed, ETA, status, sortable columns | Download list |
-| Split downloads into N parallel connections, resume after pause/restart (segment map with a SHA-256 per finished range, refreshed every 2 s; the part is verified on resume and a damaged one is fetched again) | "Max. chunks per download", resume |
-| Per-host connection limit, simultaneous download limit, force start | Download control settings |
-| Global speed limit (KiB/s) applied live | Speed limit |
-| Accounts with HTTP basic auth, premium flag, `secret-tool` storage | Account manager (simplified) |
-| Captcha hand-off queue: a challenged link pauses as **Captcha required**, the oldest challenge opens in your browser, and a pasted or Netscape cookie session resumes it | Captcha dialog (manual browser hand-off) |
-| Clipboard monitor with an asynchronous, self-healing KDE Klipper D-Bus bridge: it keeps working while JDLite is unfocused on KDE Wayland, recovers when Klipper starts late or restarts, and Klipper reads never block the GUI. Other desktops keep the focus-bound Qt signal; explicit **Paste** and **Analyze clipboard** still work there, and only read Qt while the window is active. Hidden startup never reads Qt without a bridge. Also drag & drop and container files (`.txt`, `.html`, `.m3u`, `.url`, `.json`) | Clipboard observation, container import |
-| yt-dlp backend with its full extractor set: all ~1,750 site extractors are matched against pasted and crawled links, so sites beyond the built-in media list use yt-dlp too; matching roots/container links go straight to yt-dlp, crawled page links are verified with cached metadata first and otherwise fall back to the page crawler; playlists expand; an opt-in, cached probe covers pages no extractor owns | Media host plugins |
-| Per-link **Quality…** picker for yt-dlp media in the LinkGrabber **and** for queued links in the Downloads list: choose the video stream, its audio stream and the container before downloading; every video defaults to one MP4 file, so separate video/audio streams (and split HLS/DASH parts) are merged or remuxed automatically; if MP4 cannot hold a stream's codec the download retries once as MKV instead of failing | Media format selection |
-| Post-download extraction (RAR3/RAR5, 7z, ZIPX, ZIP and tar) with `unrar`/`7zip`/`unzip`/`tar` used first when installed and libarchive as the in-process fallback; optional target folder, ordered archive-password list and delete-after-extract; a finished or imported local archive row's context menu offers **Extract now**, for every eligible row in a multi-selection, with the same settings and checks | Auto-extraction, Extract now |
-| Scheduler: start/stop/pause, speed limit, clipboard, quit at a set time | Scheduler |
-| Tray icon with quick actions and notifications | Tray / notifications |
-| Statistics: session totals, per-host traffic, live speed graph | Statistics |
-| Single instance, `jdlite URL…` forwards to the running window | Single instance |
+This table is the single source of truth for feature status. Sections below
+explain mechanism and evidence; they do not add or upgrade a status. It compares
+application features only; platform independence, Java and 24-hour support are
+not application features for this Linux-only project and are not compared.
 
-Not implemented on purpose (they need proprietary plugins or a browser):
-MEGA/1fichier/Rapidgator-style host plugins, automatic captcha solving (the
-hand-off opens the challenge and imports a session **you** provide; there is no
-OCR, recogniser farm, browser extension or bundled solver), LinkCrawler
-DEEPDECRYPT/JavaScript rule actions, DLC/CCF containers, router reconnect by
-itself (there is a reconnect **script** hook), MyJDownloader remote control and
-a browser extension. Direct links, pages,
-containers and basic-auth hosts work. yt-dlp's complete extractor set is used
-for link recognition: with the yt-dlp Python package installed (the normal
-distro package), JDLite asks all ~1,750 site extractors which URLs they own.
-Matching roots and container links go straight to the yt-dlp engine. A matching
+- **Implemented** — the code does the feature in the scope described.
+- **Partial** — the code does part of it; the row names the limit.
+- **Not implemented** — no code in this repository does it.
+
+| JDownloader feature area | Status | JDLite behavior and limits |
+|---|---|---|
+| Link collection / LinkGrabber | Implemented | Paste, drag & drop, command-line URLs and plain-text containers feed the LinkGrabber. Pages list media and archive links and packages; sizes and availability appear when link checking is enabled. |
+| LinkCrawler rules | Partial | Ordered URL regex rules rewrite matching links with capture groups and add request headers; the first enabled match wins. Headers reach page checks, yt-dlp metadata and HTTP downloads, and are dropped on cross-origin HTTP redirects. No DEEPDECRYPT or JavaScript rule actions. |
+| Packagizer | Partial | Ordered URL and file-name regex rules run when links move to Downloads: rename, package name, folder, comment and stop. Local rules only; not the full JDownloader condition set. |
+| LinkGrabber filters and views | Partial | Permanent text or regex hide filters with **Show filtered**; saved text or regex views show or hide matches. A local subset of JDownloader's filter fields. |
+| Automatic LinkGrabber move | Partial | Automatic move after a grab, optionally restricted to a case-insensitive extension allowlist; permanent filters still apply and non-matching links stay in the LinkGrabber. This fixed rule is not JDownloader's auto-confirm condition set. |
+| Package merge, folder and rename | Partial | Merge selected packages when their effective folders agree; conflicts are refused. Set a per-package download folder; rename a queued file before data is written. Merge and rename have those limits. |
+| Download list | Implemented | Packages and links tree with per-row progress, speed, ETA, status, sortable columns and context actions. |
+| Download list and LinkGrabber persistence | Implemented | Packages, links, states and partial progress persist in `downloads.json`; grabbed links persist in `grabber.json`; both restore on launch. |
+| Queueing and download control | Implemented | Pending links are scheduled by priority then age; simultaneous download limit, per-host limit, force start, start, pause and stop. |
+| Multi-connection / chunked downloads | Implemented | Split one HTTP file into up to 16 parallel range connections when the server advertises byte ranges; otherwise download it as one stream. A shared token bucket limits HTTP bandwidth. |
+| Resume | Implemented | HTTP range downloads keep a `.part` plus `.part.json` segment map; per-segment SHA-256 verified on resume; damaged or truncated data is fetched again; survives restart and crash. Servers without byte ranges restart from zero. |
+| Global speed limit | Partial | HTTP downloads share a live KiB/s token bucket. yt-dlp jobs get the rate only at start as `--limit-rate`; a change does not affect a running job, and concurrent yt-dlp jobs are not one global cap. |
+| Scheduler | Partial | Timed start, stop, pause, speed-limit on/off, clipboard on/off and quit at a set time, on daily, weekday or weekend schedules. This action set only. |
+| Auto-extract / Extract now | Partial | RAR3/RAR5, 7z, ZIPX, ZIP, tar, gz, bz2 and xz; external `unrar`, `7zip`, `unzip` and `tar` first, libarchive fallback; optional subfolder, ordered passwords, delete-after-extract. **Extract now** on finished or imported archives and multi-selections. Solid RAR and split volumes need an external tool; not JDownloader's full archive format set. |
+| Clipboard monitor | Partial | KDE Klipper D-Bus bridge reads asynchronously and recovers when Klipper starts late or restarts; it works while JDLite is unfocused on KDE Wayland. Other desktops use a focus-bound Qt signal. Explicit **Paste** and **Analyze clipboard** work everywhere; hidden startup never reads Qt without a bridge. |
+| Plain container import | Implemented | Import `.txt`, `.html`, `.htm`, `.m3u`, `.m3u8`, `.url`, `.webloc` and `.json` files. |
+| yt-dlp / site-video support | Implemented | Uses the installed yt-dlp release's extractor set to recognise and download media sites and playlists. Matching roots and container links go straight to yt-dlp; crawled page links get a cached metadata check and otherwise fall back to the page crawler; an opt-in cached probe covers pages no extractor owns. Video defaults to MP4; MKV retry; ffmpeg merges separate streams. DRM is out of scope. This is not a hoster-plugin system. |
+| Media quality picker | Partial | **Quality…** on LinkGrabber links and queued downloads: choose the video stream, audio stream and output container before download. Only yt-dlp links that expose separate formats; quality cannot change after download data starts. |
+| Account / hoster credentials | Partial | Store host, username, password, enabled and premium flags and a comment; keyring through `secret-tool`, obfuscated otherwise; HTTP Basic auth headers. No hoster-specific login, cookie refresh or premium API; the premium flag is stored and shown but no hoster plugin consumes it. |
+| Hoster / decrypt plugins | Not implemented | No plugin loader, hoster modules or decrypters; MEGA/1fichier/Rapidgator-style links get no special handling. Direct links, pages and Basic-auth hosts still work. |
+| Captcha hand-off | Partial | Recognises Cloudflare managed-challenge/Turnstile, reCAPTCHA, hCaptcha and generic forms; pauses the link, opens the oldest challenge and resumes after pasted or Netscape cookies are imported. Manual only: no OCR, recogniser farm or bundled solver; a site can reject the session. |
+| Proxy | Implemented | One HTTP/HTTPS proxy URL with optional user and password; used by the HTTP engine and passed to yt-dlp as `--proxy`. |
+| UI themes | Implemented | Auto follows the desktop palette; dark and light are built in; change live in Settings or override with `--theme`. |
+| Reconnect script hook | Implemented | Runs a user reconnect script after a configured number of consecutive errors, in a background thread with a 60 s timeout, and logs the result. The hook only; JDLite does not control the router itself. |
+| Click'n'Load local endpoint | Not implemented | No local HTTP server or Click'n'Load endpoint. Add links by paste, drag & drop, command line or container file. |
+| FolderWatch | Not implemented | No watched-folder monitoring. |
+| Event Scripter | Not implemented | No event hooks or user scripts on grab or download events. |
+| UI translations / localization | Not implemented | UI strings are English; no translation catalogs, locale switch or right-to-left layout. |
+| DLC / CCF / RSDF containers | Not implemented | No parser for DLC, CCF or RSDF containers; only plain-text containers. |
+| In-app update / WebUpdate | Not implemented | No in-app update check or WebUpdate; install and upgrade by running `install.sh` from a source tree. |
+| Module / extension manager | Not implemented | No module or extension manager; all features are built into the application. |
+| MyJDownloader remote control | Not implemented | No MyJDownloader account link, remote API or web control. |
+| Browser extension | Not implemented | No browser extension or native messaging host. |
+| Tray / notifications | Implemented | Tray icon with show, start, pause, clipboard toggle, settings and quit, plus notifications. |
+| Statistics | Implemented | Session totals, per-host traffic and a live speed graph. |
+| Single instance | Implemented | `QLocalServer` single instance; `jdlite URL…` forwards links to the running window. |
+
+### Media link handling
+
+yt-dlp's installed extractor set is used for link recognition. With the
+yt-dlp Python package installed (the normal distro package), JDLite asks every
+extractor in that release which URLs it owns. Matching roots and container
+links go straight to the yt-dlp engine. A matching
 page link is first checked with one cached, per-grab-bounded metadata probe:
 when it confirms media, that same result becomes the yt-dlp job (no second
 process); when it finds none, the page's ordinary links are crawled once so
@@ -84,10 +104,11 @@ is available, the built-in media-host list and the opt-in "Ask yt-dlp about
 unrecognized pages" probe still apply. Successful probe results are cached for
 the session. A failed probe is remembered for 60 s only for the same
 referer/cookie context; it is retried when newly learned scraping context could
-unblock it. It never probes every link on a page. This does not add
-hoster-plugin or container support; captchas use the separate hand-off below.
+unblock it. It never probes every link on a page.
 
-**Captcha hand-off, exactly:** a challenge is recognised while probing (an
+### Captcha hand-off
+
+A challenge is recognised while probing (an
 HTML response with status 403, 429 or 503, or an HTML 200 interstitial)
 when it carries a Cloudflare managed-challenge/Turnstile, reCAPTCHA, hCaptcha
 or a generic captcha form. A bodyless challenge is still recognised from
@@ -128,7 +149,9 @@ audio/video, all gated by the page referer and session cookie. A negative
 metadata probe is retried when a newly learned referer/cookie makes the page
 accessible.
 
-**Verified real-site evidence and limits:** A manual run scraped the public
+### Verified real-site evidence and limits
+
+A manual run scraped the public
 W3Schools HTML5-video page and downloaded its 788,493-byte `mov_bbb.mp4`
 through the normal analyser -> queue -> HTTP job path; ffprobe reported H.264
 video and AAC audio. That real-site check covers a direct MP4 page, **not** a
@@ -139,7 +162,9 @@ and AAC audio after merging in both cases. DRM-protected media is out of
 scope: the Vimeo demo used for fallback discovery is DRM-gated, its yt-dlp job
 fails with a DRM-format error, and no playable file is produced.
 
-**Extractor crawl limits (per grab):** at most 64 extractor pages are crawled.
+### Extractor crawl limits (per grab)
+
+At most 64 extractor pages are crawled.
 A page beyond that cap gets one metadata-only check instead, up to 64 such
 checks, and its links are not followed. A page found by crawling gets one
 nested metadata-only check and is never crawled itself. Past these bounds the
@@ -159,7 +184,7 @@ present):
 
 | Package | Enables |
 |---|---|
-| `yt-dlp` | media downloads, plus recognition through all ~1,750 site extractors when its Python package is installed (the standalone binary gives downloads, the built-in host list and the page probe) |
+| `yt-dlp` | media downloads, plus recognition through the installed yt-dlp release's extractor set when its Python package is installed (the standalone binary gives downloads, the built-in host list and the page probe) |
 | `ffmpeg` | merging separate video/audio streams (needed for high-res YouTube) |
 | `libarchive` (system library) | RAR3/RAR5, 7z and ZIPX extraction in-process — recommended, part of a normal Linux install |
 | `unrar` or `7zip` | solid RAR archives and multi-volume RAR sets (`7z`/`7zz` or `unrar`; the reduced `7za` build has no RAR codec) |
@@ -277,8 +302,8 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
    drag URLs onto the window, or pick a container file.
 2. **LinkGrabber** analyses each link: host, size, availability, and for pages
    it lists every media/archive link (title becomes the package name). Every
-   page URL is matched against yt-dlp's ~1,750 site extractors; matching roots
-   and container links go straight to the yt-dlp engine, matching page links are
+   page URL is matched against the installed yt-dlp release's extractor set;
+   matching roots and container links go straight to the yt-dlp engine, matching page links are
    verified with a bounded metadata probe (or its page is crawled when it has no
    media), and playlists expand into single links. Pages that no extractor owns
    can be checked with **Ask yt-dlp about unrecognized pages**, one bounded,
@@ -353,8 +378,8 @@ LinkGrabber's view controls.
 | `~/.cache/jdlite/logs/jdlite.log` | rotating log file |
 | `~/Downloads/<package>/<file>.part` | in-progress data + `.part.json` resume map |
 
-The LinkGrabber restores its waiting packages and links from `grabber.json` on
-launch. **Clear LinkGrabber** removes them from that file as well. Session
+`grabber.json` holds the waiting LinkGrabber packages and links. **Clear
+LinkGrabber** removes them from that file as well. Session
 cookies stay in memory, as they do for the download queue, and are never
 written to this file.
 
