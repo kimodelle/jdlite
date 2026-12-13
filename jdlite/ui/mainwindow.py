@@ -1237,6 +1237,10 @@ class MainWindow(QMainWindow):
         pending = self.manager.pending_count()
         if pending:
             self._log("info", f"{pending} download(s) restored from the last session")
+        grabbed = self.grabber.link_count()
+        if grabbed:
+            self._log("info",
+                      f"{grabbed} grabbed link(s) restored from the last session")
         challenges = len(self.manager.captcha_queue())
         if challenges:
             self._log("info",
