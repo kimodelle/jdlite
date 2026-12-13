@@ -227,6 +227,32 @@ class ArchivePasswordTest(unittest.TestCase):
             self.assertIn("password", message.lower())
             self.assertTrue(archive.exists())
 
+    def test_unzip_command_always_has_a_password_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "plain.zip"
+            _zip(archive)
+            commands = []
+
+            def fake_run(command, _log_line):
+                commands.append(list(command))
+                return False, "unable to get password"
+
+            with (mock.patch("jdlite.archive.shutil.which",
+                             side_effect=lambda name: "/usr/bin/unzip"
+                             if name == "unzip" else None),
+                  mock.patch("jdlite.archive._seven_zip", return_value=""),
+                  mock.patch("jdlite.archive.libarchive.available",
+                             return_value=False),
+                  mock.patch("jdlite.archive._run", side_effect=fake_run)):
+                ok, _message = extract_archive(archive, target_dir=root / "dest")
+
+            self.assertFalse(ok)
+            self.assertTrue(commands)
+            command = commands[0]
+            self.assertIn("-P", command)
+            self.assertEqual(command[command.index("-P") + 1], "")
+
     def test_encrypted_7z_password(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

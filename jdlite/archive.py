@@ -495,8 +495,8 @@ def _extract_into(path: Path, suffix: str, target: Path, log_line,
         for password in values:
             if unzip_path:
                 command = [unzip_path, "-o", "-q"]
-                if password:
-                    command += ["-P", password]
+                # An empty password stops unzip from asking on the terminal.
+                command += ["-P", password]
                 command += [str(path), "-d", str(target)]
                 attempts.append(lambda command=command: _run(command, log_line))
             if seven:
