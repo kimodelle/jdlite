@@ -14,6 +14,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
+# Isolate every XDG path before the application modules resolve them.
+_TMP = Path(tempfile.mkdtemp(prefix="jdlite-archive-tests-"))
+os.environ.setdefault("XDG_CONFIG_HOME", str(_TMP / "config"))
+os.environ.setdefault("XDG_CACHE_HOME", str(_TMP / "cache"))
+os.environ.setdefault("XDG_DATA_HOME", str(_TMP / "data"))
+
 from PyQt6.QtCore import QEvent
 from PyQt6.QtGui import QContextMenuEvent
 from PyQt6.QtWidgets import QApplication, QMenu
