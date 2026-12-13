@@ -36,6 +36,8 @@ from PyQt6.QtWidgets import (
 
 from ..about import about_html
 from ..accounts import AccountStore
+from ..automove import AutoMovePolicy
+from ..clipboardsource import ClipboardSource
 from ..archive import missing_tool_packages
 from ..config import APP_TITLE, APP_VERSION, UI_FILE, Settings, config_dir, save_settings
 from ..engine_ytdlp import find_ytdlp
@@ -79,7 +81,16 @@ class MainWindow(QMainWindow):
         self.scheduler = scheduler
         self._colors = colors
         self._really_quit = False
-        self._last_clipboard = ""
+        # The startup singleShot below owns the initial baseline; until it
+        # runs, the first background text must be treated as pre-launch.
+        self._clipboard_ready = False
+        self._manual_clipboard_pending = False
+        self._clipboard_source = ClipboardSource(
+            enabled=settings.clipboard_monitor,
+            qt_reader=lambda: QApplication.clipboard().text(),
+            window_active=self.isActiveWindow,
+            parent=self,
+        )
         self._tray_note_shown = False
         self._captcha_pinned = False
         self._action_icons: dict[str, str] = {}
@@ -104,7 +115,6 @@ class MainWindow(QMainWindow):
         self._apply_settings_to_ui()
         self._refresh_all()
         QTimer.singleShot(0, self._startup_messages)
-        QTimer.singleShot(300, self._on_clipboard)
 
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(700)
@@ -431,6 +441,7 @@ class MainWindow(QMainWindow):
         self.tree.openItem.connect(self._open_link_file)
 
         self.grabber_page.addRequested.connect(self._analyze)
+        self.grabber_page.pasteRequested.connect(self._paste_clipboard)
         self.grabber_page.moveRequested.connect(self._move_grabbed)
         self.grabber_page.removeRequested.connect(self._remove_grabbed)
         self.grabber_page.clearRequested.connect(self._clear_grabber)
@@ -449,7 +460,8 @@ class MainWindow(QMainWindow):
         self.captcha_panel.resumeRequested.connect(self._resume_captcha)
         self.captcha_panel.skipRequested.connect(self._skip_captcha)
 
-        QApplication.clipboard().dataChanged.connect(self._on_clipboard)
+        self._clipboard_source.textAvailable.connect(self._on_clipboard_text)
+        QApplication.clipboard().dataChanged.connect(self._clipboard_source.qt_changed)
 
         select_all = QShortcut(QKeySequence("Ctrl+A"), self.tree)
         select_all.activated.connect(self._select_all)
@@ -502,6 +514,7 @@ class MainWindow(QMainWindow):
     def _periodic(self) -> None:
         self.tree.refresh_packages()
         self._refresh_tabs()
+        self._clipboard_source.poll()
 
     def _refresh_tabs(self) -> None:
         links = sum(len(package.links) for package in self.manager.packages)
@@ -571,6 +584,7 @@ class MainWindow(QMainWindow):
 
     def _set_clipboard_monitor(self, enabled: bool) -> None:
         self.settings.clipboard_monitor = bool(enabled)
+        self._clipboard_source.set_enabled(bool(enabled))
         self.actions["clipboard"].blockSignals(True)
         self.actions["clipboard"].setChecked(bool(enabled))
         self.actions["clipboard"].blockSignals(False)
@@ -598,21 +612,50 @@ class MainWindow(QMainWindow):
         self._log("info", f"Checking {len(clean)} link(s)…")
         self.grabber_page.set_busy(True)
 
+    def _request_manual_clipboard(self, callback) -> None:
+        # An explicit Analyze owns the clipboard read.  A background read that
+        # is already in flight can emit its (possibly forced) result before the
+        # manual callback; suppress that emission so Analyze runs once.
+        self._manual_clipboard_pending = True
+        try:
+            self._clipboard_source.request_text(callback)
+        except Exception:
+            self._manual_clipboard_pending = False
+            raise
+
     def _analyze_clipboard(self) -> None:
-        text = QApplication.clipboard().text()
+        self._request_manual_clipboard(self._analyze_clipboard_text)
+
+    def _analyze_clipboard_text(self, text: str) -> None:
+        # The source records this text as consumed, so a late Klipper signal
+        # for the same contents cannot become a second automatic grab.
+        self._manual_clipboard_pending = False
+        self._clipboard_ready = True
         urls = extract_urls_from_text(text)[:100]
         if urls:
             self._analyze(urls)
         else:
             self.statusBar().showMessage("No links found on the clipboard", 3000)
 
-    def _on_clipboard(self) -> None:
-        if not self.settings.clipboard_monitor:
+    def _paste_clipboard(self) -> None:
+        self._clipboard_source.request_text(self._paste_clipboard_text)
+
+    def _paste_clipboard_text(self, text: str) -> None:
+        if text:
+            self.grabber_page.insert_text(text)
+
+    def _on_clipboard_text(self, text: str) -> None:
+        if self._manual_clipboard_pending:
+            # The manual callback will handle the authoritative result.
             return
-        text = QApplication.clipboard().text()
-        if not text or text == self._last_clipboard or len(text) > 200_000:
+        if not self._clipboard_ready:
+            self._clipboard_ready = True
             return
-        self._last_clipboard = text
+        self._consider_clipboard(text)
+
+    def _consider_clipboard(self, text: str) -> None:
+        if not text or len(text) > 200_000:
+            return
         urls = extract_urls_from_text(text)[:50]
         if not urls:
             return
@@ -636,22 +679,33 @@ class MainWindow(QMainWindow):
         self._refresh_tabs()
         added = set(self.grabber.last_added_uids)
         # Auto-move only what this analysis produced, and do not pull the user
-        # away from whatever they were doing.
+        # away from whatever they were doing.  _move_grabbed applies
+        # AutoMovePolicy at the enforcement boundary so no automatic caller can
+        # bypass the allowlist or a permanent filter.
         if count and added and self.settings.clipboard_auto_start:
             self._move_grabbed(added, focus=False, automatic=True)
 
     def _move_grabbed(self, uids: set[str] | None = None, focus: bool = True,
                       automatic: bool = False) -> None:
-        if uids is None:
-            uids = self.grabber_page.selected_uids()
-            if not uids:
-                # Move what the current view/filter shows, not links hidden by
-                # a permanent filter or an active display view.
-                uids = self.grabber_page.visible_uids()
-        # Permanent filters must not be bypassed by auto-move or a stale
-        # selection; Show filtered is the explicit manual restore path.
-        uids = self.grabber_page.movable_uids(
-            uids, include_manual_filtered=not automatic)
+        if automatic:
+            # Single enforcement point for automatic moves: allowlist and
+            # permanent filters are both decided by AutoMovePolicy.  In
+            # particular, Show filtered cannot widen this set.
+            policy = AutoMovePolicy.from_setting(
+                self.settings.auto_move_extensions,
+                invalid=self.settings.auto_move_extensions_invalid)
+            uids = policy.eligible(
+                uids or (), self.grabber.packages,
+                excluded_uids=self.grabber_page.filtered_uids())
+        else:
+            if uids is None:
+                uids = self.grabber_page.selected_uids()
+                if not uids:
+                    # Move what the current view/filter shows, not links hidden
+                    # by a permanent filter or an active display view.
+                    uids = self.grabber_page.visible_uids()
+            # Manual moves can use Show filtered to restore a hidden row.
+            uids = self.grabber_page.movable_uids(uids)
         if not uids:
             return
         added_total = 0
@@ -806,8 +860,9 @@ class MainWindow(QMainWindow):
             for uid in uids:
                 found = self.manager.lookup(uid)
                 if found:
-                    # Remember it so the clipboard monitor does not re-grab it.
-                    self._last_clipboard = found[1].url
+                    # Record it before the Qt signal fires so the clipboard
+                    # monitor does not re-grab the app's own copy.
+                    self._clipboard_source.consume(found[1].url)
                     QApplication.clipboard().setText(found[1].url)
                     self.statusBar().showMessage("URL copied", 2000)
                     break
@@ -821,6 +876,8 @@ class MainWindow(QMainWindow):
             self._open_captcha(uids[0])
         elif action == "open_file":
             self._open_link_file(uids[0])
+        elif action == "extract_now":
+            self.manager.extract_now(uids)
         elif action == "open_folder":
             self._open_folder_for(uids[0])
         elif action == "rename_package":
@@ -1141,7 +1198,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ startup
     def _startup_messages(self) -> None:
         # Whatever is already on the clipboard at start-up is old news.
-        self._last_clipboard = QApplication.clipboard().text()
+        self._clipboard_ready = False
+        self._clipboard_source.request_text(
+            self._on_startup_clipboard, allow_qt=False)
         self._log("info", f"{APP_TITLE} {APP_VERSION} started")
         self._log("info", f"Downloads: {self.settings.download_dir}")
         missing = missing_tool_packages()
@@ -1162,6 +1221,11 @@ class MainWindow(QMainWindow):
             self._refresh_captchas(show=True)
         else:
             self._refresh_captchas()
+
+    def _on_startup_clipboard(self, _text: str) -> None:
+        # The source owns the text.  The window only needs to know that the
+        # baseline is established, so early emissions are not analyzed.
+        self._clipboard_ready = True
 
     # ------------------------------------------------------------------ UI state
     def _ui_path(self) -> Path:
@@ -1224,6 +1288,7 @@ class MainWindow(QMainWindow):
         self._save_ui()
         save_settings(self.settings)
         self._ui_timer.stop()
+        self._clipboard_source.stop()
         self.grabber.stop()
         self.manager.shutdown()
         self._teardown_tray()

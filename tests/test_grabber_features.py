@@ -22,6 +22,7 @@ from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QDialog  # noqa: E402
 
 from jdlite.accounts import AccountStore  # noqa: E402
+from jdlite.clipboardsource import ClipboardSource  # noqa: E402
 from jdlite.config import Settings  # noqa: E402
 from jdlite.extractor import Candidate  # noqa: E402
 from jdlite.grabber import GrabLink, GrabPackage, LinkGrabber  # noqa: E402
@@ -35,6 +36,7 @@ from jdlite.theme import apply_theme  # noqa: E402
 from jdlite.ui.grabbview import LinkGrabberPanel  # noqa: E402
 from jdlite.ui.mainwindow import MainWindow  # noqa: E402
 from jdlite.ytdlp_artifacts import completed_streams  # noqa: E402
+from tests.test_clipboard_source import FakeBridge  # noqa: E402
 
 
 class PackagizerTest(unittest.TestCase):
@@ -398,15 +400,13 @@ class LinkGrabberFilterTest(unittest.TestCase):
             self.assertIn("Show filtered (1)", panel.show_filtered.text())
             self.assertEqual(panel.filtered_uids(), {text.uid})
             self.assertEqual(panel.visible_uids(), {pdf.uid})
+            self.assertEqual(panel.movable_uids({pdf.uid, text.uid}), {pdf.uid})
 
             panel.show_filtered.setChecked(True)
             self.assertFalse(children["a.pdf"].isHidden())
             self.assertFalse(children["b.txt"].isHidden())
             self.assertEqual(panel.visible_uids(), {pdf.uid, text.uid})
             self.assertEqual(panel.movable_uids({pdf.uid, text.uid}), {pdf.uid, text.uid})
-            self.assertEqual(
-                panel.movable_uids({pdf.uid, text.uid}, include_manual_filtered=False),
-                {pdf.uid})
 
             panel.show_filtered.setChecked(False)
             self.assertTrue(children["b.txt"].isHidden())
@@ -421,12 +421,12 @@ class LinkGrabberFilterTest(unittest.TestCase):
             panel.deleteLater()
 
 
-class LinkGrabberAutoMoveFilterTest(unittest.TestCase):
+class LinkGrabberManualMoveFilterTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_auto_move_ignores_show_filtered_toggle(self):
+    def test_show_filtered_restores_manual_move(self):
         colors = apply_theme(self.app, "dark")
         panel = LinkGrabberPanel(colors)
         try:
@@ -435,11 +435,9 @@ class LinkGrabberAutoMoveFilterTest(unittest.TestCase):
             panel.rebuild([GrabPackage(key="pkg", name="Pkg", links=[pdf, text])])
             panel.set_filters([{"name": "No text", "pattern": r"[.]txt$",
                                 "regex": True, "enabled": True}])
+            self.assertEqual(panel.movable_uids({pdf.uid, text.uid}), {pdf.uid})
             panel.show_filtered.setChecked(True)
             self.assertEqual(panel.movable_uids({pdf.uid, text.uid}), {pdf.uid, text.uid})
-            self.assertEqual(
-                panel.movable_uids({pdf.uid, text.uid}, include_manual_filtered=False),
-                {pdf.uid})
         finally:
             panel.deleteLater()
 
@@ -935,6 +933,249 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                 moved = {link.name for _package, link in manager.iter_links()}
                 self.assertEqual(moved, {"a.pdf", "b.txt"})
 
+    def _mixed_grab(self, window, grabber, links):
+        package = GrabPackage(key="mixed", name="Mixed", links=links)
+        grabber.packages = [package]
+        grabber._by_key = {"mixed": package}
+        grabber.last_added_uids = [link.uid for link in links]
+        grabber._busy = False
+        window.grabber_page.rebuild([package])
+        return package
+
+    def _names(self, manager) -> set[str]:
+        return {link.name for _package, link in manager.iter_links()}
+
+    def test_auto_move_allowlist_through_real_grabber_event_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                window.settings.clipboard_auto_start = True
+                window.settings.auto_move_extensions = ["mp4", "pdf"]
+                grabber._run += 1
+                run = grabber._run
+                grabber._busy = True
+                grabber._events.put(("package", {
+                    "run": run, "key": "mixed", "name": "Mixed"}))
+                for url in ("https://example.com/movie.MP4?token=1",
+                            "https://example.com/doc.pdf",
+                            "https://example.com/archive.zip",
+                            "https://example.com/notes.txt"):
+                    grabber._events.put(("link", {
+                        "run": run, "key": "mixed",
+                        "candidate": Candidate.make(url),
+                    }))
+                grabber._drain()
+                grabber._events.put(("done", {"run": run, "text": ""}))
+                grabber._drain()
+
+                self.assertEqual(self._names(manager),
+                                 {"movie.MP4", "doc.pdf"})
+                self.assertEqual(
+                    {link.name for package in grabber.packages
+                     for link in package.links},
+                    {"archive.zip", "notes.txt"})
+
+    def test_auto_move_allowlist_moves_only_matching_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                mp4 = GrabLink(url="https://example.com/movie.mp4",
+                               name="movie.mp4", host="example.com")
+                pdf = GrabLink(url="https://example.com/doc.pdf",
+                               name="doc.pdf", host="example.com")
+                archive = GrabLink(url="https://example.com/archive.zip",
+                                   name="archive.zip", host="example.com")
+                notes = GrabLink(url="https://example.com/notes.txt",
+                                 name="notes.txt", host="example.com")
+                self._mixed_grab(window, grabber, [mp4, pdf, archive, notes])
+                window.settings.clipboard_auto_start = True
+                window.settings.auto_move_extensions = ["mp4", "pdf"]
+
+                window._on_grab_finished(1)
+
+                self.assertEqual(self._names(manager), {"movie.mp4", "doc.pdf"})
+                self.assertEqual(
+                    {link.name for package in grabber.packages
+                     for link in package.links},
+                    {"archive.zip", "notes.txt"})
+                self.assertEqual(
+                    window.grabber_page.visible_uids(), {archive.uid, notes.uid})
+
+                # Non-matching files stay manually movable.
+                window._move_grabbed({archive.uid})
+                self.assertEqual(self._names(manager),
+                                 {"movie.mp4", "doc.pdf", "archive.zip"})
+                self.assertEqual(
+                    {link.name for package in grabber.packages
+                     for link in package.links},
+                    {"notes.txt"})
+
+    def test_auto_move_allowlist_is_case_insensitive_and_handles_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                upper_mp4 = GrabLink(
+                    url="https://example.com/MOVIE.MP4?token=1",
+                    name="MOVIE.MP4", host="example.com")
+                upper_pdf = GrabLink(
+                    url="https://example.com/Report.PDF?token=2",
+                    name="Report.PDF", host="example.com")
+                upper_txt = GrabLink(
+                    url="https://example.com/notes.TXT?token=3",
+                    name="notes.TXT", host="example.com")
+                # The display name is extensionless; the URL path supplies the
+                # extension after the query string.
+                query_pdf = GrabLink(
+                    url="https://example.com/files/clip.PDF?token=4",
+                    name="download", host="example.com")
+                extensionless = GrabLink(
+                    url="https://example.com/download", name="README",
+                    host="example.com")
+                self._mixed_grab(
+                    window, grabber,
+                    [upper_mp4, upper_pdf, upper_txt, query_pdf, extensionless])
+                window.settings.clipboard_auto_start = True
+                window.settings.auto_move_extensions = ["mp4", "pdf"]
+
+                window._on_grab_finished(1)
+
+                self.assertEqual(
+                    self._names(manager),
+                    {"MOVIE.MP4", "Report.PDF", "download"})
+                self.assertEqual(
+                    {link.name for package in grabber.packages
+                     for link in package.links},
+                    {"notes.TXT", "README"})
+
+    def test_auto_move_allowlist_no_match_keeps_everything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                links = [
+                    GrabLink(url="https://example.com/a.mp4", name="a.mp4",
+                             host="example.com"),
+                    GrabLink(url="https://example.com/b.pdf", name="b.pdf",
+                             host="example.com"),
+                    GrabLink(url="https://example.com/c.zip", name="c.zip",
+                             host="example.com"),
+                ]
+                self._mixed_grab(window, grabber, links)
+                window.settings.clipboard_auto_start = True
+                window.settings.auto_move_extensions = ["exe"]
+
+                window._on_grab_finished(1)
+
+                self.assertEqual(self._names(manager), set())
+                self.assertEqual(
+                    {link.name for package in grabber.packages
+                     for link in package.links},
+                    {"a.mp4", "b.pdf", "c.zip"})
+                self.assertEqual(window.grabber_page.visible_uids(),
+                                 {link.uid for link in links})
+
+    def test_auto_move_empty_allowlist_keeps_move_all_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                links = [
+                    GrabLink(url="https://example.com/a.mp4", name="a.mp4",
+                             host="example.com"),
+                    GrabLink(url="https://example.com/b.pdf", name="b.pdf",
+                             host="example.com"),
+                    GrabLink(url="https://example.com/c.zip", name="c.zip",
+                             host="example.com"),
+                ]
+                self._mixed_grab(window, grabber, links)
+                window.settings.clipboard_auto_start = True
+                window.settings.auto_move_extensions = []
+
+                window._on_grab_finished(1)
+
+                self.assertEqual(self._names(manager),
+                                 {"a.mp4", "b.pdf", "c.zip"})
+                self.assertEqual(grabber.packages, [])
+
+    def test_auto_move_invalid_allowlist_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                mp4 = GrabLink(url="https://example.com/a.mp4", name="a.mp4",
+                               host="example.com")
+                notes = GrabLink(url="https://example.com/a.txt",
+                                 name="a.txt", host="example.com")
+                self._mixed_grab(window, grabber, [mp4, notes])
+                window.settings.clipboard_auto_start = True
+                window.settings.auto_move_extensions = []
+                window.settings.auto_move_extensions_raw = "!"
+
+                window._on_grab_finished(1)
+
+                self.assertEqual(self._names(manager), set())
+                self.assertEqual(
+                    {link.name for package in grabber.packages
+                     for link in package.links},
+                    {"a.mp4", "a.txt"})
+
+    def test_auto_move_allowlist_still_respects_permanent_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                mp4 = GrabLink(url="https://example.com/a.mp4", name="a.mp4",
+                               host="example.com")
+                archive = GrabLink(url="https://example.com/a.zip",
+                                   name="a.zip", host="example.com")
+                notes = GrabLink(url="https://example.com/a.txt",
+                                 name="a.txt", host="example.com")
+                self._mixed_grab(window, grabber, [mp4, archive, notes])
+                window.grabber_page.set_filters([{
+                    "name": "No zip", "pattern": r"[.]zip$",
+                    "regex": True, "enabled": True}])
+                window.grabber_page.show_filtered.setChecked(True)
+                window.settings.clipboard_auto_start = True
+                window.settings.auto_move_extensions = ["mp4", "zip"]
+
+                window._on_grab_finished(1)
+
+                self.assertEqual(self._names(manager), {"a.mp4"})
+                self.assertEqual(
+                    {link.name for package in grabber.packages
+                     for link in package.links},
+                    {"a.zip", "a.txt"})
+
+    def test_auto_move_allowlist_setting_is_visible_in_settings_dialog(self):
+        from jdlite.ui.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(download_dir=tmp)
+            settings.auto_move_extensions = ["mp4", "pdf"]
+            dialog = SettingsDialog(settings, apply_theme(self.app, "dark"))
+            try:
+                self.assertEqual(dialog.auto_move_extensions.text(), "mp4, pdf")
+                dialog.auto_move_extensions.setText("MOVIE, .PDF, movie")
+                dialog.accept()
+                self.assertEqual(dialog.updated.auto_move_extensions,
+                                 ["movie", "pdf"])
+
+                dialog.auto_move_extensions.setText("mp4, bad/type")
+                dialog.accept()
+                self.assertIn("Invalid extension",
+                              dialog.auto_move_extensions_error.text())
+                self.assertEqual(dialog.updated.auto_move_extensions,
+                                 ["movie", "pdf"])
+            finally:
+                dialog.deleteLater()
+
+    def test_settings_dialog_can_clear_an_invalid_saved_allowlist(self):
+        from jdlite.ui.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(download_dir=tmp,
+                                auto_move_extensions="mp4/bad")
+            dialog = SettingsDialog(settings, apply_theme(self.app, "dark"))
+            try:
+                self.assertIn("could not be parsed",
+                              dialog.auto_move_extensions_error.text())
+                dialog.auto_move_extensions.clear()
+                dialog.accept()
+                self.assertEqual(dialog.updated.auto_move_extensions, [])
+                self.assertIsNone(dialog.updated.auto_move_extensions_raw)
+                self.assertFalse(dialog.updated.auto_move_extensions_invalid)
+            finally:
+                dialog.deleteLater()
+
     def test_packagizer_applies_at_window_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = Settings(download_dir=tmp)
@@ -995,6 +1236,240 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                          for _package, link in manager.iter_links()}
                 self.assertEqual(paths["a.bin"], Path(tmp) / "A" / "a.bin")
                 self.assertEqual(paths["b.bin"], Path(tmp) / "B" / "b.bin")
+
+    def test_clipboard_source_wiring_and_explicit_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, grabber):
+                window._set_clipboard_monitor(True)
+                # The startup singleShot, not __init__, establishes the
+                # pre-launch baseline.
+                self.assertFalse(window._clipboard_ready)
+                window._clipboard_ready = True
+                self.assertTrue(window._clipboard_source.enabled)
+                window.hide()
+                self.assertFalse(window.isActiveWindow())
+
+                with mock.patch.object(window, "_analyze") as analyze:
+                    window._clipboard_source.textAvailable.emit(
+                        "https://example.com/from-klipper.zip")
+                analyze.assert_called_once_with(
+                    ["https://example.com/from-klipper.zip"], focus=False)
+
+                # The UI tick drives the source, and disabling the monitor is
+                # reflected in the source before the next tick.
+                with mock.patch.object(window._clipboard_source, "poll") as poll:
+                    window._periodic()
+                poll.assert_called_once_with()
+                window._set_clipboard_monitor(False)
+                self.assertFalse(window._clipboard_source.enabled)
+
+                # Analyze clipboard and Paste both request text from the same
+                # source; neither reaches QClipboard directly.
+                window._set_clipboard_monitor(True)
+                with mock.patch.object(
+                        window._clipboard_source, "request_text") as request, \
+                        mock.patch.object(window, "_analyze") as analyze:
+                    window._analyze_clipboard()
+                    request.assert_called_once()
+                    request.call_args.args[0](
+                        "https://example.com/manual.zip")
+                analyze.assert_called_once_with([
+                    "https://example.com/manual.zip"])
+
+                with mock.patch.object(
+                        window._clipboard_source, "request_text") as request:
+                    window.grabber_page.pasteRequested.emit()
+                    request.assert_called_once()
+                    request.call_args.args[0](
+                        "https://example.com/paste.zip")
+                self.assertEqual(window.grabber_page.input.toPlainText(),
+                                 "https://example.com/paste.zip")
+
+                # The initial clipboard is remembered without analyzing it.
+                window._clipboard_ready = False
+                with mock.patch.object(window, "_analyze") as analyze:
+                    window._on_clipboard_text("https://example.com/old.zip")
+                analyze.assert_not_called()
+                self.assertEqual(window._clipboard_source.enabled, True)
+
+                # Startup must prime the source without allowing a hidden
+                # QClipboard read when no bridge exists.
+                with mock.patch.object(
+                        window._clipboard_source, "request_text") as request:
+                    window._startup_messages()
+                request.assert_called_once()
+                self.assertFalse(request.call_args.kwargs["allow_qt"])
+
+    def test_late_klipper_changed_signal_after_manual_analyze_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, _manager, _grabber):
+                bridge = FakeBridge()
+                source = ClipboardSource(
+                    enabled=True, bridge_factory=lambda: bridge,
+                    rediscover_ticks=1)
+                source.textAvailable.connect(window._on_clipboard_text)
+                emitted = []
+                source.textAvailable.connect(emitted.append)
+                window._clipboard_source = source
+                window._clipboard_ready = True
+                text = "https://example.com/manual.zip"
+                try:
+                    with mock.patch.object(window, "_analyze") as analyze:
+                        window._analyze_clipboard()
+                        bridge.finish(text)
+                        analyze.assert_called_once_with([text])
+                        self.assertEqual(emitted, [])
+
+                        # Klipper emits clipboardHistoryUpdated even when the
+                        # same contents are set again.  The source compares the
+                        # read with what Analyze consumed and stays silent, so
+                        # the late re-delivery never reaches the window.
+                        bridge.changed.emit()
+                        source.poll()
+                        bridge.finish(text)
+                        self.assertEqual(emitted, [])
+                        analyze.assert_called_once_with([text])
+
+                        # A silent read is not sticky: the next unchanged poll
+                        # must stay quiet as well.
+                        source.poll()
+                        bridge.finish(text)
+                        self.assertEqual(emitted, [])
+                        analyze.assert_called_once_with([text])
+                finally:
+                    source.stop()
+
+    def test_paste_then_same_klipper_copy_does_not_analyze(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, _manager, grabber):
+                bridge = FakeBridge()
+                source = ClipboardSource(
+                    enabled=True, bridge_factory=lambda: bridge,
+                    rediscover_ticks=1)
+                source.textAvailable.connect(window._on_clipboard_text)
+                emitted = []
+                source.textAvailable.connect(emitted.append)
+                window._clipboard_source = source
+                window._clipboard_ready = True
+                text = "https://example.com/pasted.zip"
+                try:
+                    with mock.patch.object(window, "_analyze") as analyze:
+                        # Paste reads the current text and inserts it.  It is
+                        # not a grab, and Paste does not touch the window's
+                        # last-seen clipboard value.
+                        window._paste_clipboard()
+                        bridge.finish(text)
+                        self.assertEqual(window.grabber_page.input.toPlainText(),
+                                         text)
+                        analyze.assert_not_called()
+
+                        # Klipper emits its history signal even when the same
+                        # contents are set again.  The source compares the
+                        # read, so the pasted URL is not announced or grabbed.
+                        bridge.changed.emit()
+                        source.poll()
+                        bridge.finish(text)
+                        self.assertEqual(emitted, [])
+                        analyze.assert_not_called()
+                        self.assertEqual(grabber.link_count(), 0)
+
+                        # A real change after the paste is still grabbed once.
+                        newer = "https://example.com/after-paste.zip"
+                        bridge.changed.emit()
+                        source.poll()
+                        bridge.finish(newer)
+                        self.assertEqual(emitted, [newer])
+                        analyze.assert_called_once_with([newer], focus=False)
+                finally:
+                    source.stop()
+
+    def test_paste_with_qt_fallback_does_not_analyze_same_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, _manager, grabber):
+                current = {"text": "https://example.com/pasted-qt.zip"}
+                source = ClipboardSource(
+                    enabled=True,
+                    qt_reader=lambda: current["text"],
+                    window_active=lambda: True,
+                    bridge_factory=lambda: None,
+                    rediscover_ticks=1)
+                source.textAvailable.connect(window._on_clipboard_text)
+                emitted = []
+                source.textAvailable.connect(emitted.append)
+                window._clipboard_source = source
+                window._clipboard_ready = True
+                try:
+                    with mock.patch.object(window, "_analyze") as analyze:
+                        # No Klipper: Paste reads through the active window's
+                        # Qt clipboard and inserts the text.
+                        window._paste_clipboard()
+                        self.assertEqual(
+                            window.grabber_page.input.toPlainText(),
+                            current["text"])
+                        analyze.assert_not_called()
+
+                        # Qt repeats dataChanged for the same contents.  The
+                        # pasted URL must not become a second grab.
+                        source.qt_changed()
+                        self.assertEqual(emitted, [])
+                        analyze.assert_not_called()
+                        self.assertEqual(grabber.link_count(), 0)
+
+                        # A real change through the Qt fallback is still
+                        # grabbed once.
+                        newer = "https://example.com/after-qt-paste.zip"
+                        current["text"] = newer
+                        source.qt_changed()
+                        self.assertEqual(emitted, [newer])
+                        analyze.assert_called_once_with([newer], focus=False)
+                finally:
+                    source.stop()
+
+    def test_manual_analyze_ignores_in_flight_background_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, _manager, _grabber):
+                bridge = FakeBridge()
+                source = ClipboardSource(
+                    enabled=True, bridge_factory=lambda: bridge,
+                    rediscover_ticks=1)
+                source.textAvailable.connect(window._on_clipboard_text)
+                emitted = []
+                source.textAvailable.connect(emitted.append)
+                window._clipboard_source = source
+                window._clipboard_ready = True
+                text = "https://example.com/manual-race.zip"
+                try:
+                    with mock.patch.object(window, "_analyze") as analyze:
+                        # A background read is already in flight when the user
+                        # clicks Analyze; a Klipper change force-emits that old
+                        # read before the manual callback.
+                        source.poll()
+                        window._analyze_clipboard()
+                        bridge.changed.emit()
+                        bridge.finish(text)
+
+                        # The background emission really happened, but the
+                        # pending manual read kept it from analyzing.
+                        self.assertEqual(emitted, [text])
+                        analyze.assert_called_once_with([text])
+                        self.assertFalse(window._manual_clipboard_pending)
+
+                        # The same text from the next background poll is still
+                        # not a second grab.
+                        source.poll()
+                        bridge.finish(text)
+                        analyze.assert_called_once_with([text])
+
+                        # A genuinely new copy after the manual read is still
+                        # monitored; pending suppression does not lose it.
+                        newer = "https://example.com/after-race.zip"
+                        source.poll()
+                        bridge.finish(newer)
+                        self.assertIn(mock.call([newer], focus=False),
+                                      analyze.call_args_list)
+                        self.assertEqual(emitted, [text, newer])
+                finally:
+                    source.stop()
 
     def test_merge_default_folders_different_names_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

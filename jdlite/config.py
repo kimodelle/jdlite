@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from .automove import parse_extensions
 from .crawler_rules import MAX_RULES
 
 APP_NAME = "jdlite"
@@ -150,6 +151,9 @@ class Settings:
     # LinkGrabber
     clipboard_monitor: bool = True
     clipboard_auto_start: bool = False
+    auto_move_extensions: list[str] = field(default_factory=list)
+    auto_move_extensions_raw: Any = field(
+        default=None, compare=False, repr=False)
     probe_links: bool = True
     grab_all_page_links: bool = False
     ytdlp_path: str = ""
@@ -177,12 +181,33 @@ class Settings:
     log_level: str = "info"
 
     def __post_init__(self) -> None:
+        raw_value = self.auto_move_extensions
+        extensions, invalid = parse_extensions(raw_value)
+        self.auto_move_extensions = extensions
+        # A saved value that cannot be parsed is kept as raw text.  Its
+        # presence is the single invalid flag: automatic moves fail closed
+        # instead of turning a bad list into "move everything".
+        if invalid:
+            self.auto_move_extensions_raw = raw_value
+        elif self.auto_move_extensions_raw is not None:
+            self.auto_move_extensions_raw = None
         if not self.download_dir:
             self.download_dir = str(user_downloads_dir())
 
     # -- persistence -------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        raw = data.pop("auto_move_extensions_raw", None)
+        if raw is not None:
+            # Persist the unparsable text so a reload cannot turn it into the
+            # empty, unrestricted list.
+            data["auto_move_extensions"] = raw
+        return data
+
+    @property
+    def auto_move_extensions_invalid(self) -> bool:
+        """True when the saved extension list could not be parsed."""
+        return self.auto_move_extensions_raw is not None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Settings":
@@ -195,6 +220,10 @@ class Settings:
         settings.grabber_filters = _dict_list(data.get("grabber_filters"))
         settings.crawler_rules = _dict_list(data.get("crawler_rules"))[:MAX_RULES]
         settings.extract_passwords = _password_list(data.get("extract_passwords"))
+        raw_extensions = data.get("auto_move_extensions")
+        extensions, invalid = parse_extensions(raw_extensions)
+        settings.auto_move_extensions = extensions
+        settings.auto_move_extensions_raw = raw_extensions if invalid else None
         if not settings.download_dir:
             settings.download_dir = str(user_downloads_dir())
         settings.max_concurrent = max(1, min(16, settings.max_concurrent))

@@ -501,6 +501,8 @@ class DownloadTree(QTreeWidget):
         if found and found[1].state in (State.FINISHED, State.SKIPPED,
                                         State.UNVERIFIED):
             add("Open file", "open_file", "open")
+        add("Extract now", "extract_now", "archive",
+            any(self.manager.can_extract_now(uid) for uid in uids))
         renameable = bool(found and found[1].state in
                           (State.QUEUED, State.FAILED))
         qualityable = False

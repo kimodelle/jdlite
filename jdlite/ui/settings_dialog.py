@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..archive import library_report, tools_report
+from ..automove import parse_extensions
 from ..config import Settings
 from ..engine_ytdlp import find_ytdlp
 
@@ -109,10 +110,36 @@ class SettingsDialog(QDialog):
             "Copied URLs are added to the LinkGrabber and analysed")
         self.clipboard_auto_start = _check(
             "Move grabbed links to Downloads automatically", settings.clipboard_auto_start)
+        raw_extensions = settings.auto_move_extensions_raw
+        if isinstance(raw_extensions, str):
+            extension_text = raw_extensions
+        elif isinstance(raw_extensions, (list, tuple)):
+            extension_text = ", ".join(str(item) for item in raw_extensions)
+        else:
+            extension_text = ", ".join(settings.auto_move_extensions)
+        self.auto_move_extensions = QLineEdit(extension_text)
+        self.auto_move_extensions.setPlaceholderText("e.g. mp4, pdf")
+        self.auto_move_extensions.setClearButtonEnabled(True)
+        self.auto_move_extensions.setToolTip(
+            "Comma-separated file extensions for automatic moves. "
+            "Wildcards such as *.mp4 are accepted. Leave empty to move every "
+            "grabbed link. Case-insensitive; applies to the final extension "
+            "of the link's file name or URL.")
+        self.auto_move_extensions_error = QLabel("")
+        self.auto_move_extensions_error.setWordWrap(True)
+        self.auto_move_extensions_error.setStyleSheet("color: #b00020;")
+        if settings.auto_move_extensions_invalid:
+            self.auto_move_extensions_error.setText(
+                "The saved auto-move extension list could not be parsed. "
+                "Enter a valid list, or clear the field to move every "
+                "grabbed link.")
         self.notify = _check("Show desktop notifications", settings.notify)
         for box in (self.folder_per_package, self.auto_start, self.clipboard_monitor,
-                    self.clipboard_auto_start, self.notify):
+                    self.clipboard_auto_start):
             form.addRow(box)
+        form.addRow("Auto-move only these extensions", self.auto_move_extensions)
+        form.addRow("", self.auto_move_extensions_error)
+        form.addRow(self.notify)
         form.addRow(QLabel(""))
         self.tray_enabled = _check("Show a tray icon", settings.tray_enabled)
         self.close_to_tray = _check("Close to tray instead of quitting", settings.close_to_tray)
@@ -353,6 +380,19 @@ class SettingsDialog(QDialog):
         updated.auto_start = self.auto_start.isChecked()
         updated.clipboard_monitor = self.clipboard_monitor.isChecked()
         updated.clipboard_auto_start = self.clipboard_auto_start.isChecked()
+        raw_extensions = self.auto_move_extensions.text()
+        extensions, invalid = parse_extensions(raw_extensions)
+        if invalid:
+            shown = ", ".join(invalid[:6])
+            if len(invalid) > 6:
+                shown += ", …"
+            self.auto_move_extensions_error.setText(
+                f"Invalid extension(s): {shown}. Use comma-separated values "
+                "such as mp4, pdf (wildcards like *.mp4 are fine).")
+            return
+        self.auto_move_extensions_error.clear()
+        updated.auto_move_extensions = extensions
+        updated.auto_move_extensions_raw = None
         updated.notify = self.notify.isChecked()
         updated.tray_enabled = self.tray_enabled.isChecked()
         updated.close_to_tray = self.close_to_tray.isChecked()

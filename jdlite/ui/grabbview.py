@@ -220,6 +220,7 @@ class GrabTree(QTreeWidget):
 
 class LinkGrabberPanel(QWidget):
     addRequested = pyqtSignal(list)
+    pasteRequested = pyqtSignal()
     moveRequested = pyqtSignal()
     removeRequested = pyqtSignal(set)
     clearRequested = pyqtSignal()
@@ -263,7 +264,7 @@ class LinkGrabberPanel(QWidget):
         self.analyze_button.setProperty("accent", True)
         self.analyze_button.clicked.connect(self._emit_add)
         paste = QPushButton("Paste")
-        paste.clicked.connect(self._paste)
+        paste.clicked.connect(self.pasteRequested.emit)
         container = QPushButton("Add container…")
         container.clicked.connect(self._pick_container)
         clear = QPushButton("Clear list")
@@ -365,10 +366,7 @@ class LinkGrabberPanel(QWidget):
             self.addRequested.emit(urls)
             self.input.clear()
 
-    def _paste(self) -> None:
-        from PyQt6.QtWidgets import QApplication
-
-        text = QApplication.clipboard().text()
+    def insert_text(self, text: str) -> None:
         if not text:
             return
         current = self.input.toPlainText()
@@ -511,15 +509,14 @@ class LinkGrabberPanel(QWidget):
         """Links hidden by permanent filters, regardless of the restore toggle."""
         return set(self._filtered_uids)
 
-    def movable_uids(self, uids: set[str], *,
-                     include_manual_filtered: bool = True) -> set[str]:
-        """Apply the permanent-filter policy to a proposed move.
+    def movable_uids(self, uids: set[str]) -> set[str]:
+        """Apply the permanent-filter policy to a manual move.
 
-        Manual moves may use Show filtered to include hidden rows; automatic
-        moves always exclude them, even when the inspection toggle is on.
+        Manual moves may use Show filtered to include hidden rows.  Automatic
+        moves never use this path; AutoMovePolicy owns their filter exclusion.
         """
         chosen = set(uids)
-        if include_manual_filtered and self.show_filtered.isChecked():
+        if self.show_filtered.isChecked():
             return chosen
         return chosen - self._filtered_uids
 

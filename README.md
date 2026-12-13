@@ -34,6 +34,7 @@ to print the installed version.
 | Packagizer-style rules: ordered URL/file-name regex matches, rename, package name, folder, comment and stop-after-rule | Packagizer |
 | LinkCrawler rules: ordered URL regex rules that rewrite matching links with capture groups and add custom request headers; the first match wins, the headers reach page checks, yt-dlp metadata and downloads, and JDLite's HTTP client drops them on cross-origin redirects | LinkCrawler rules (local subset) |
 | Permanent LinkGrabber filters (text/regex) with **Show filtered** restore, plus saved views (text/regex, show/hide matches) | LinkGrabber filters/views |
+| Automatic move to Downloads for completed grabs, optionally restricted to a case-insensitive extension allowlist (e.g. `mp4, pdf`; empty moves all); permanent filters still apply and non-matching links stay in the LinkGrabber | Automatic LinkGrabber move with file-type restriction |
 | Merge selected LinkGrabber packages when effective folders agree (conflicts refused), per-package download folder, pre-download file rename | Merge packages, download paths, rename |
 | Packages + links tree, per-row progress bars, speed, ETA, status, sortable columns | Download list |
 | Split downloads into N parallel connections, resume after pause/restart (segment map with a SHA-256 per finished range, refreshed every 2 s; the part is verified on resume and a damaged one is fetched again) | "Max. chunks per download", resume |
@@ -41,10 +42,10 @@ to print the installed version.
 | Global speed limit (KiB/s) applied live | Speed limit |
 | Accounts with HTTP basic auth, premium flag, `secret-tool` storage | Account manager (simplified) |
 | Captcha hand-off queue: a challenged link pauses as **Captcha required**, the oldest challenge opens in your browser, and a pasted or Netscape cookie session resumes it | Captcha dialog (manual browser hand-off) |
-| Clipboard monitor, drag & drop, container files (`.txt`, `.html`, `.m3u`, `.url`, `.json`) | Clipboard observation, container import |
+| Clipboard monitor with an asynchronous, self-healing KDE Klipper D-Bus bridge: it keeps working while JDLite is unfocused on KDE Wayland, recovers when Klipper starts late or restarts, and Klipper reads never block the GUI. Other desktops keep the focus-bound Qt signal; explicit **Paste** and **Analyze clipboard** still work there, and only read Qt while the window is active. Hidden startup never reads Qt without a bridge. Also drag & drop and container files (`.txt`, `.html`, `.m3u`, `.url`, `.json`) | Clipboard observation, container import |
 | yt-dlp backend with its full extractor set: all ~1,750 site extractors are matched against pasted and crawled links, so sites beyond the built-in media list use yt-dlp too; matching roots/container links go straight to yt-dlp, crawled page links are verified with cached metadata first and otherwise fall back to the page crawler; playlists expand; an opt-in, cached probe covers pages no extractor owns | Media host plugins |
 | Per-link **Quality…** picker for yt-dlp media in the LinkGrabber **and** for queued links in the Downloads list: choose the video stream, its audio stream and the container before downloading; every video defaults to one MP4 file, so separate video/audio streams (and split HLS/DASH parts) are merged or remuxed automatically; if MP4 cannot hold a stream's codec the download retries once as MKV instead of failing | Media format selection |
-| Post-download extraction (RAR3/RAR5, 7z, ZIPX, ZIP and tar) with `unrar`/`7zip`/`unzip`/`tar` used first when installed and libarchive as the in-process fallback; optional target folder, ordered archive-password list and delete-after-extract | Auto-extraction |
+| Post-download extraction (RAR3/RAR5, 7z, ZIPX, ZIP and tar) with `unrar`/`7zip`/`unzip`/`tar` used first when installed and libarchive as the in-process fallback; optional target folder, ordered archive-password list and delete-after-extract; a finished or imported local archive row's context menu offers **Extract now**, for every eligible row in a multi-selection, with the same settings and checks | Auto-extraction, Extract now |
 | Scheduler: start/stop/pause, speed limit, clipboard, quit at a set time | Scheduler |
 | Tray icon with quick actions and notifications | Tray / notifications |
 | Statistics: session totals, per-host traffic, live speed graph | Statistics |
@@ -187,9 +188,22 @@ Auto-extraction writes below **Settings → Extraction → Extraction folder**
 archive. **Archive passwords** are tried in order, so a list can cover a
 batch of differently encrypted archives. Passwords are stored in plain text
 in `~/.config/jdlite/settings.json`; use file permissions if that matters.
-A wrong password, a corrupt archive, an unsafe path or a pre-existing
-non-empty target leaves the download itself complete and marks the row with
-an extraction error instead of blocking the queue.
+During automatic extraction, a wrong password, a corrupt archive, an unsafe
+path or a pre-existing non-empty target leaves the download itself complete
+and marks the row with an extraction error instead of blocking the queue.
+
+A finished archive row (or an archive imported as a local file, or every
+eligible row in a multi-selection) also offers **Extract now** in its context
+menu until that extraction's output already exists. In subfolder mode a
+pre-existing non-empty target folder, a file at that path, or a broken symlink
+also withholds it; source-folder mode still offers it because its target is the
+normal download folder, and leaves the collision check to extraction. It runs
+the same extraction pipeline with the current extraction folder, password list,
+delete-after-extract option and collision/traversal checks, so it can extract
+with auto-extraction off or retry after a password is added. A multi-volume set
+is only offered when every queued part has finished and its first volume is
+present, then extracts from that volume and marks every volume row, so a second
+run is not offered.
 
 ## Archive backend: the options
 
@@ -394,7 +408,8 @@ become unverified on the next start instead of staying silently accepted.
 ## Tests
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 316 tests
+PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 54 extraction tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests         # 403 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 

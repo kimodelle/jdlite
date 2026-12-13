@@ -450,9 +450,11 @@ class DownloadManager(QObject):
             return None
         if engine == "file":
             path = Path(url)
-            link = Link(url=url, name=name or path.name, size=size, host="local",
+            actual_size = (path.stat().st_size if path.exists() else None)
+            file_size = size if size is not None else actual_size
+            link = Link(url=url, name=name or path.name, size=file_size, host="local",
                         engine="file", state=State.SKIPPED,
-                        path=str(path), downloaded=path.stat().st_size if path.exists() else 0,
+                        path=str(path), downloaded=file_size or 0,
                         finished=time.time(), comment=comment or "file on disk")
             package.links.append(link)
             self._index[link.uid] = (package, link)
@@ -998,12 +1000,15 @@ class DownloadManager(QObject):
         elif kind == "extracted":
             ok = bool(event[2])
             message = str(event[3]) if len(event) > 3 else ""
+            manual = bool(event[6]) if len(event) > 6 else False
             if ok:
                 if EXTRACTION_FAILED in link.comment:
                     link.comment = "  ".join(
                         part for part in link.comment.split("  ")
                         if part != EXTRACTION_FAILED)
-                link.comment = (link.comment + "  " if link.comment else "") + "extracted"
+                if "extracted" not in link.comment.split("  "):
+                    link.comment = ((link.comment + "  " if link.comment else "")
+                                    + "extracted")
                 link.error = ""
                 link.meta["extracted"] = True
                 extracted = str(event[4]) if len(event) > 4 else ""
@@ -1041,7 +1046,10 @@ class DownloadManager(QObject):
             self.save()
             # _on_done held this notice back while extraction was owed; the
             # extraction outcome, success or failure, finally settles the queue.
-            self._announce_completion(package)
+            # A manual Extract now is not a queue completion: announcing it
+            # again would repeat the notice the download already produced.
+            if not manual:
+                self._announce_completion(package)
 
     def _announce_completion(self, package: Package) -> None:
         """Announce a settled queue once, without repeating reported failures."""
@@ -1360,6 +1368,20 @@ class DownloadManager(QObject):
         return base / (name or set_name(path))
 
     @staticmethod
+    def _target_occupied(target: Path) -> bool:
+        """True when extracting into ``target`` would hit an existing path.
+
+        A broken symlink does not satisfy ``exists()`` but still makes the
+        target folder impossible to create, so it counts as occupied too.
+        """
+        try:
+            if target.exists():
+                return not target.is_dir() or any(target.iterdir())
+            return target.is_symlink()
+        except OSError:
+            return True
+
+    @staticmethod
     def _volume_name(link: Link) -> str:
         """Name that identifies the link's set, even after a renamed download.
 
@@ -1452,7 +1474,108 @@ class DownloadManager(QObject):
             if primary is not None and primary.state == State.FINISHED:
                 self._auto_extract(primary)
 
-    def _start_extraction(self, link: Link) -> None:
+    @staticmethod
+    def _extraction_ready(link: Link) -> bool:
+        """A finished download or an archive imported from local disk."""
+        return (link.state == State.FINISHED
+                or (link.engine == "file" and link.state == State.SKIPPED))
+
+    def can_extract_now(self, uid: str) -> bool:
+        """True when ``uid`` is a finished or local archive ready to extract.
+
+        A local archive imported into Downloads is stored as ``SKIPPED``
+        because its file is already on disk; it is just as extractable as a
+        finished download.  Every queued multi-volume part must be ready and on
+        disk, and the set's first volume must be among them, so extraction
+        always starts from volume 1.  In subfolder mode a pre-existing
+        non-empty target is also a collision, so the action is withheld before
+        the user can click it.  The row menu and :meth:`extract_now` share this
+        predicate, so a disabled entry never hides a working path.
+        """
+        found = self._index.get(uid)
+        if found is None:
+            return False
+        _package, link = found
+        if not self._extraction_ready(link) or not link.path:
+            return False
+        path = Path(link.path)
+        if not path.is_file() or not (is_archive(path)
+                                      or volume_key(path) is not None):
+            return False
+        members = self._set_members(link)
+        if any(not self._extraction_ready(member) or not member.path
+               or not Path(member.path).is_file() for member in members):
+            return False
+        if members and self._set_primary(members) is None:
+            # A set without its first volume cannot extract from volume 1.
+            return False
+        # A set extracts as one unit.  An older build may have marked only its
+        # first volume, so any marked member with an existing output makes the
+        # whole set ineligible instead of starting a doomed second run.
+        extracted = any(member.meta.get("extracted") for member in members)
+        # Subfolder mode knows the exact output folder before extraction, so
+        # any occupied target is a collision and must not offer the action.
+        # Source-folder mode keeps its original marker-only policy because its
+        # target is the download folder, whose existing contents are normal;
+        # its collision check stays at extraction time.
+        target = self._extraction_target(link)
+        if self.settings.extract_subfolder:
+            if self._target_occupied(target):
+                return False
+        elif extracted or link.meta.get("extracted"):
+            try:
+                if target.exists() and (not target.is_dir()
+                                        or any(target.iterdir())):
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def extract_now(self, uids: list[str]) -> int:
+        """Extract every eligible archive among ``uids`` now.
+
+        The configured extraction folder, ordered password list,
+        delete-after-extract option and the collision/traversal checks in
+        :func:`jdlite.archive.extract_archive` all apply, so this is the same
+        path as automatic extraction.  A multi-volume set extracts once from
+        its first volume, and only when every queued part is ready on disk and
+        that first volume is present.  Returns how many archives or sets were
+        started.
+        """
+        started = 0
+        planned: set[str] = set()
+        for uid in uids:
+            found = self._index.get(uid)
+            if found is None:
+                continue
+            _package, link = found
+            if link.state == State.EXTRACTING:
+                self.logMessage.emit("info", f"{link.name}: extraction is already running")
+                continue
+            if not self.can_extract_now(uid):
+                if link.meta.get("extracted"):
+                    self.logMessage.emit("info", f"{link.name}: already extracted")
+                elif not any(member.state == State.EXTRACTING
+                             for member in self._set_members(link)):
+                    self.logMessage.emit(
+                        "warning",
+                        f"{link.name}: only a finished or local archive with "
+                        "all parts on disk can be extracted now",
+                    )
+                continue
+            # A set extracts once from volume 1, exactly as automatic
+            # extraction does; a single archive extracts itself.  The
+            # availability check already proved every member is on disk.
+            primary = self._set_primary(self._set_members(link)) or link
+            if primary.uid in planned:
+                continue
+            planned.add(primary.uid)
+            self._start_extraction(primary, manual=True)
+            self.logMessage.emit("info", f"Extracting {primary.display_name} now")
+            started += 1
+        return started
+
+    def _start_extraction(self, link: Link, *, manual: bool = False) -> None:
         path = Path(link.path)
         link.state = State.EXTRACTING
         self._dirty = True
@@ -1471,7 +1594,10 @@ class DownloadManager(QObject):
             ok = False
             message = ""
             extracted = ""
-            deleted_siblings: tuple[str, ...] = ()
+            # Every volume of a successfully extracted set shares that state,
+            # so no sibling row offers a second run; only the volumes actually
+            # deleted by delete-after-extract move their row to the output.
+            extracted_siblings: tuple[str, ...] = ()
             try:
                 ok, message = extract_archive(
                     path,
@@ -1489,18 +1615,19 @@ class DownloadManager(QObject):
                             volume.unlink(missing_ok=True)
                         except OSError:
                             continue
+                if ok:
+                    extracted_siblings = siblings
                 # A deleted archive must not look like a missing download on the
                 # next start; point the link at what extraction produced instead.
                 if ok and delete_attempted and target.is_dir():
                     extracted = str(target)
-                    deleted_siblings = siblings
             except Exception as exc:  # pragma: no cover - defensive boundary
                 # A backend or filesystem surprise must settle the link, not
                 # leave it extracting forever and block the queue.
                 log.exception("extraction crashed for %s", path)
                 message = f"unexpected extraction error: {exc}"
             self._events.put(("extracted", link.uid, ok, message, extracted,
-                              deleted_siblings))
+                              extracted_siblings, manual))
 
         thread = threading.Thread(target=work, name=f"extract-{link.uid}", daemon=True)
         self._archive_pool = [item for item in self._archive_pool if item.is_alive()]
