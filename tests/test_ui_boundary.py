@@ -210,9 +210,8 @@ class UiCompletionBoundaryTest(unittest.TestCase):
               LocalServer(payload) as server):
             with self._window(tmp, Path(config_tmp) / "config",
                               archive=archive) as (window, manager):
-                # The manager timer is live.  Keep the new link queued until
-                # the collision file exists; otherwise the timer can start it
-                # during setup and the stale check never runs.
+                # Stop the manager's scheduling so the timer cannot start the link
+                # before the collision file exists.
                 manager.stop_all()
                 package = manager.add_package("UiBoundary")
                 link = manager.add_link(package, url=server.url("/" + name),
