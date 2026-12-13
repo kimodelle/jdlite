@@ -54,7 +54,7 @@ not application features for this Linux-only project and are not compared.
 | Scheduler | Partial | Timed start, stop, pause, speed-limit on/off, clipboard on/off and quit at a set time, on daily, weekday or weekend schedules. This action set only. |
 | Auto-extract / Extract now | Partial | RAR3/RAR5, 7z, ZIPX, ZIP, tar, gz, bz2 and xz; external `unrar`, `7zip`, `unzip` and `tar` first, libarchive fallback; optional subfolder, ordered passwords, delete-after-extract. **Extract now** on finished or imported archives and multi-selections. Solid RAR and split volumes need an external tool; not JDownloader's full archive format set. |
 | Clipboard monitor | Partial | KDE Klipper D-Bus bridge reads asynchronously and recovers when Klipper starts late or restarts; it works while JDLite is unfocused on KDE Wayland. Other desktops use a focus-bound Qt signal. Explicit **Paste** and **Analyze clipboard** work everywhere; hidden startup never reads Qt without a bridge. |
-| Plain container import | Implemented | Import `.txt`, `.html`, `.htm`, `.m3u`, `.m3u8`, `.url`, `.webloc` and `.json` files. |
+| Plain container import | Implemented | Import `.txt`, `.html`, `.htm`, `.m3u`, `.m3u8`, `.url`, `.webloc`, `.pls` and `.json` files. |
 | yt-dlp / site-video support | Implemented | Uses the installed yt-dlp release's extractor set to recognise and download media sites and playlists. Matching roots and container links go straight to yt-dlp; crawled page links get a cached metadata check and otherwise fall back to the page crawler; an opt-in cached probe covers pages no extractor owns. Video defaults to MP4; MKV retry; ffmpeg merges separate streams. DRM is out of scope. This is not a hoster-plugin system. |
 | Media quality picker | Partial | **Quality…** on LinkGrabber links and queued downloads: choose the video stream, audio stream and output container before download. Only yt-dlp links that expose separate formats; quality cannot change after download data starts. |
 | Account / hoster credentials | Partial | Store host, username, password, enabled and premium flags and a comment; keyring through `secret-tool`, obfuscated otherwise; HTTP Basic auth headers. No hoster-specific login, cookie refresh or premium API; the premium flag is stored and shown but no hoster plugin consumes it. |
@@ -64,7 +64,7 @@ not application features for this Linux-only project and are not compared.
 | UI themes | Implemented | Auto follows the desktop palette; dark and light are built in; change live in Settings or override with `--theme`. |
 | Reconnect script hook | Implemented | Runs a user reconnect script after a configured number of consecutive errors, in a background thread with a 60 s timeout, and logs the result. The hook only; JDLite does not control the router itself. |
 | Click'n'Load local endpoint | Not implemented | No local HTTP server or Click'n'Load endpoint. Add links by paste, drag & drop, command line or container file. |
-| FolderWatch | Partial | Watches one configured folder for `.txt`, `.html`, `.m3u`, `.url` and `.json` files. It waits for each file to stop changing, adds only links not already in the LinkGrabber or queue, and moves the file to `processed/` or `error/`. Files are limited to 8 MiB. Not recursive; no other container types. |
+| FolderWatch | Partial | Watches one configured folder for `.txt`, `.html`, `.m3u`, `.url` and `.json` files. It waits for each file to stop changing, adds only links not already in the LinkGrabber or queue, and moves the file to `processed/` after the LinkGrabber finishes analysing its links, or to `error/` for a bad file. A queued file stays in the watched folder until then; if it changes, the new contents are processed instead of the edited file being moved. Files are limited to 8 MiB. Not recursive; no other container types. |
 | Event Scripter | Not implemented | No event hooks or user scripts on grab or download events. |
 | UI translations / localization | Not implemented | UI strings are English; no translation catalogs, locale switch or right-to-left layout. |
 | DLC / CCF / RSDF containers | Not implemented | No parser for DLC, CCF or RSDF containers; only plain-text containers. |
@@ -434,8 +434,8 @@ become unverified on the next start instead of staying silently accepted.
 ## Tests
 
 ```bash
-PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 54 extraction tests
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests         # 420 tests
+PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 55 extraction tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests         # 431 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 
@@ -471,8 +471,12 @@ notification, red rows and kept archive), the scheduler, FolderWatch
 (extension filtering, the stable-file delay and reset, duplicate filtering,
 the busy-grab duplicate race, processed/error moves, move failures, name
 collisions, size/read errors, no link truncation, folder validation, the
-settings field, and a real LinkGrabber end-to-end run that adds one new link,
-skips a known link and moves the file), the model and the single-instance socket. LinkCrawler-rule tests cover rule
+settings field, queued-file close safety before and during analysis, an edited
+queued file that is kept and reprocessed through MainWindow, and a real
+LinkGrabber end-to-end run that adds one new link, skips a known link and moves
+the file), the model, the **Add container** panel button and File menu picker
+with real local files and their shared `.pls` filter, its cancel, empty-file and
+unreadable-file paths, and the single-instance socket. LinkCrawler-rule tests cover rule
 validation and first-match ordering (including overlapping rules, emitted media
 candidates, host/name refresh and page links rewritten before the media
 filter), malformed regex/absolute-replacement handling, header parsing and
