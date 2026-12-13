@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +19,7 @@ os.environ.setdefault("XDG_CONFIG_HOME", str(_TMP / "config"))
 os.environ.setdefault("XDG_CACHE_HOME", str(_TMP / "cache"))
 os.environ.setdefault("XDG_DATA_HOME", str(_TMP / "data"))
 
+from PyQt6.QtGui import QAction  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QDialog  # noqa: E402
 
@@ -37,6 +39,7 @@ from jdlite.ui.grabbview import LinkGrabberPanel  # noqa: E402
 from jdlite.ui.mainwindow import MainWindow  # noqa: E402
 from jdlite.ytdlp_artifacts import completed_streams  # noqa: E402
 from tests.test_clipboard_source import FakeBridge  # noqa: E402
+from server import LocalServer  # noqa: E402
 
 
 class PackagizerTest(unittest.TestCase):
@@ -844,6 +847,146 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                 scheduler._timer.stop()
                 window.deleteLater()
                 self.app.processEvents()
+
+    def _wait_for_grabber_url(self, grabber, url: str) -> None:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if not grabber.busy and url in grabber.urls():
+                return
+            QTest.qWait(50)
+        self.fail(f"LinkGrabber did not receive {url}")
+
+    def _wait_for_grabber_idle(self, grabber) -> None:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if not grabber.busy:
+                return
+            QTest.qWait(50)
+        self.fail("LinkGrabber did not finish")
+
+    def test_add_container_button_loads_a_selected_pls_file(self):
+        payload = b"container payload"
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(payload) as server:
+            container = Path(tmp) / "links.pls"
+            target = server.url("/file.bin")
+            container.write_text(f"{target}\n", encoding="utf-8")
+            with self._window(tmp) as (window, _manager, grabber):
+                with mock.patch(
+                    "jdlite.ui.grabbview.QFileDialog.getOpenFileName",
+                    return_value=(str(container), ""),
+                ) as picker:
+                    window.grabber_page.container_button.click()
+                self.assertIn("*.pls", picker.call_args.args[3])
+
+                self._wait_for_grabber_url(grabber, target)
+                self.assertEqual(
+                    [link.url for package in grabber.packages
+                     for link in package.links].count(target),
+                    1,
+                )
+
+    def test_file_menu_add_container_loads_a_selected_file(self):
+        payload = b"menu container payload"
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(payload) as server:
+            container = Path(tmp) / "links.txt"
+            target = server.url("/file.bin")
+            container.write_text(f"{target}\n", encoding="utf-8")
+            with self._window(tmp) as (window, _manager, grabber):
+                action = next(
+                    action for action in window.findChildren(QAction)
+                    if action.text() == "Add container file…")
+                with mock.patch(
+                    "jdlite.ui.mainwindow.QFileDialog.getOpenFileName",
+                    return_value=(str(container), ""),
+                ) as picker:
+                    action.trigger()
+                self.assertIn("*.pls", picker.call_args.args[3])
+
+                self._wait_for_grabber_url(grabber, target)
+
+    def test_add_container_cancel_does_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, _manager, grabber):
+                with mock.patch(
+                    "jdlite.ui.grabbview.QFileDialog.getOpenFileName",
+                    return_value=("", ""),
+                ):
+                    window.grabber_page.container_button.click()
+                self.assertFalse(grabber.busy)
+                self.assertEqual(grabber.packages, [])
+
+    def test_add_empty_container_reports_no_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            container = Path(tmp) / "empty.txt"
+            container.write_text("", encoding="utf-8")
+            with self._window(tmp) as (window, _manager, grabber):
+                with mock.patch(
+                    "jdlite.ui.grabbview.QFileDialog.getOpenFileName",
+                    return_value=(str(container), ""),
+                ):
+                    window.grabber_page.container_button.click()
+                self._wait_for_grabber_idle(grabber)
+                self.assertEqual(grabber.packages, [])
+                status = window.grabber_page.status.text()
+                self.assertIn("No links found in empty.txt", status)
+                self.assertNotIn("No downloadable links", status)
+
+    def test_add_unreadable_container_reports_the_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            container = Path(tmp) / "blocked.txt"
+            container.write_text("https://example.com/file.bin\n", encoding="utf-8")
+            container.chmod(0)
+            try:
+                if os.access(container, os.R_OK):
+                    self.skipTest("cannot make a file unreadable for this user")
+                with self._window(tmp) as (window, _manager, grabber):
+                    with mock.patch(
+                        "jdlite.ui.grabbview.QFileDialog.getOpenFileName",
+                        return_value=(str(container), ""),
+                    ):
+                        window.grabber_page.container_button.click()
+                    self._wait_for_grabber_idle(grabber)
+                    self.assertEqual(grabber.packages, [])
+                    status = window.grabber_page.status.text()
+                    self.assertIn("Could not read blocked.txt", status)
+                    self.assertNotIn("No downloadable links", status)
+            finally:
+                container.chmod(0o600)
+
+    def test_superseded_run_still_drops_its_empty_package(self):
+        class FakeAnalyzer:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def stop(self):
+                pass
+
+            def run(self, _urls):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            grabber = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"))
+            try:
+                grabber._run = 1
+                grabber._busy = True
+                grabber._events.put(("package", {
+                    "run": 1, "key": "old", "name": "Old"}))
+                grabber._drain()
+                self.assertIn("old", [package.key for package in grabber.packages])
+
+                with mock.patch("jdlite.grabber.Analyzer", FakeAnalyzer):
+                    grabber._start(["https://example.com/next"])
+                grabber._events.put(("done", {"run": 1, "text": ""}))
+                grabber._drain()
+
+                self.assertNotIn("old",
+                                 [package.key for package in grabber.packages])
+            finally:
+                grabber.stop()
 
     def test_restored_grabber_is_visible_at_window_start(self):
         with tempfile.TemporaryDirectory() as tmp:

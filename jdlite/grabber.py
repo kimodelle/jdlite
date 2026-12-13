@@ -185,6 +185,15 @@ class GrabPackage:
         )
 
 
+@dataclass
+class _RunState:
+    """State owned by one analysis run until its done event arrives."""
+
+    packages: set[str] = field(default_factory=set)
+    added: list[str] = field(default_factory=list)
+    final_status: str = ""
+
+
 class LinkGrabber(QObject):
     changed = pyqtSignal()
     status = pyqtSignal(str)
@@ -203,8 +212,7 @@ class LinkGrabber(QObject):
         self._thread: threading.Thread | None = None
         self._analyzer: Analyzer | None = None
         self._run = 0
-        self._run_added: dict[int, list[str]] = {}
-        self._run_packages: dict[int, set[str]] = {}
+        self._runs: dict[int, _RunState] = {}
         self.last_added_uids: list[str] = []
         self.last_merge_error = ""
         self._busy = False
@@ -476,8 +484,7 @@ class LinkGrabber(QObject):
             self._analyzer.stop()
         self._run += 1
         run = self._run
-        self._run_added.clear()
-        self._run_packages.clear()
+        self._runs[run] = _RunState()
         self._analyzer = Analyzer(self.settings, self.accounts, self._emitter(run))
         self._busy = True
         self.status.emit("Checking links\u2026")
@@ -534,12 +541,20 @@ class LinkGrabber(QObject):
                 break
             run = payload.get("run")
             current = run is None or run == self._run
+            state = self._runs.get(run)
+            if state is None:
+                state = _RunState()
+                if run is not None:
+                    self._runs[run] = state
             # Results from a superseded run are still real links the user asked
             # for, so keep them; only status text and completion are newer-run
             # concerns.
             if kind == "status":
+                text = str(payload.get("text") or "")
+                if payload.get("final"):
+                    state.final_status = text
                 if current:
-                    self.status.emit(str(payload.get("text") or ""))
+                    self.status.emit(text)
             elif kind == "package":
                 key = str(payload.get("key") or "")
                 package = self._package_for(
@@ -550,8 +565,7 @@ class LinkGrabber(QObject):
                     package.name = str(payload["name"])
                 if payload.get("comment"):
                     package.comment = str(payload["comment"])
-                if run is not None:
-                    self._run_packages.setdefault(run, set()).add(key)
+                state.packages.add(key)
                 dirty = True
             elif kind == "link":
                 key = str(payload.get("key") or "")
@@ -579,27 +593,29 @@ class LinkGrabber(QObject):
                     meta=candidate.meta,
                 )
                 package.links.append(link)
-                if run is not None:
-                    self._run_added.setdefault(run, []).append(link.uid)
+                state.added.append(link.uid)
                 dirty = True
             elif kind == "done":
                 # A page whose only links were unplayable extractor matches
                 # leaves an empty package behind; drop it instead of showing a
                 # dead-end row the user cannot move. This must happen for a
                 # superseded run too, or its empty package leaks.
-                touched = self._run_packages.pop(run, set())
-                dropped = self._drop_empty_packages(touched)
+                state = self._runs.pop(run, state)
+                dropped = self._drop_empty_packages(state.packages)
                 if dropped:
                     dirty = True
                 if not current:
                     continue
                 self._busy = False
-                self.last_added_uids = self._run_added.pop(run, [])
+                self.last_added_uids = state.added
                 text = str(payload.get("text") or "")
-                self.status.emit(text)
-                if dropped and not text:
-                    self.status.emit(
-                        f"No downloadable links in {', '.join(dropped)}")
+                if text:
+                    self.status.emit(text)
+                elif dropped:
+                    self.status.emit(state.final_status or
+                                     f"No downloadable links in {', '.join(dropped)}")
+                else:
+                    self.status.emit(text)
                 self.finished.emit(len(self.packages))
                 dirty = True
         if dirty:

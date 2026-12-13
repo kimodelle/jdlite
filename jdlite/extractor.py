@@ -722,11 +722,13 @@ class Analyzer:
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
-                self._emit("status", text=f"Could not read {path.name}: {exc}")
+                self._emit("status", text=f"Could not read {path.name}: {exc}",
+                           final=True)
                 return
             urls = extract_urls_from_text(text)
             if not urls:
-                self._emit("status", text=f"No links found in {path.name}")
+                self._emit("status", text=f"No links found in {path.name}",
+                           final=True)
             for url in urls[: self.settings.max_crawl_links]:
                 self._spawn(self._crawled_link, url, key, "")
             return

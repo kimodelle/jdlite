@@ -55,7 +55,7 @@ from ..theme import apply_theme
 from .captcha_panel import CaptchaPanel
 from .crawler_rules_dialog import CrawlerRulesDialog
 from .downloadview import DownloadTree
-from .grabbview import LinkGrabberPanel
+from .grabbview import CONTAINER_FILE_FILTER, LinkGrabberPanel
 from .filters_dialog import FiltersDialog
 from .quality_dialog import QualityDialog
 from .logview import LogView
@@ -1262,8 +1262,7 @@ class MainWindow(QMainWindow):
 
     def _pick_container(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Add container file", "",
-            "Containers (*.txt *.html *.htm *.m3u *.m3u8 *.url *.webloc *.json);;All files (*)")
+            self, "Add container file", "", CONTAINER_FILE_FILTER)
         if path:
             self._analyze([path])
 

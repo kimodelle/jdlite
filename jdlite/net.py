@@ -98,7 +98,10 @@ MEDIA_EXTENSIONS = {
     ".dmg", ".jar", ".pkg", ".snap", ".flatpakref", ".sig", ".asc", ".par2",
 }
 
-CONTAINER_EXTENSIONS = {".txt", ".html", ".htm", ".m3u", ".m3u8", ".url", ".webloc", ".pls", ".json"}
+CONTAINER_EXTENSIONS = (
+    ".txt", ".html", ".htm", ".m3u", ".m3u8", ".url", ".webloc", ".pls",
+    ".json",
+)
 
 
 # ------------------------------------------------------------------ formatting

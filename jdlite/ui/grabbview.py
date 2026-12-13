@@ -26,7 +26,12 @@ from PyQt6.QtWidgets import (
 from ..grabber import GrabPackage
 from ..icons import icon
 from ..linkfilter import GrabFilter
-from ..net import format_size
+from ..net import CONTAINER_EXTENSIONS, format_size
+
+CONTAINER_FILE_FILTER = (
+    "Containers (" + " ".join(f"*{suffix}" for suffix in CONTAINER_EXTENSIONS)
+    + ");;All files (*)"
+)
 
 HEADERS = ["File", "Host", "Size", "Quality", "Availability", "Comment", "Folder"]
 COL_FILE, COL_HOST, COL_SIZE, COL_QUALITY, COL_AVAIL, COL_COMMENT, COL_FOLDER = range(7)
@@ -265,11 +270,11 @@ class LinkGrabberPanel(QWidget):
         self.analyze_button.clicked.connect(self._emit_add)
         paste = QPushButton("Paste")
         paste.clicked.connect(self.pasteRequested.emit)
-        container = QPushButton("Add container…")
-        container.clicked.connect(self._pick_container)
+        self.container_button = QPushButton("Add container…")
+        self.container_button.clicked.connect(self._pick_container)
         clear = QPushButton("Clear list")
         clear.clicked.connect(self.clearRequested.emit)
-        for widget in (self.analyze_button, paste, container):
+        for widget in (self.analyze_button, paste, self.container_button):
             buttons.addWidget(widget)
         buttons.addStretch(1)
         buttons.addWidget(clear)
@@ -374,9 +379,7 @@ class LinkGrabberPanel(QWidget):
 
     def _pick_container(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Add container file", "",
-            "Containers (*.txt *.html *.htm *.m3u *.m3u8 *.url *.webloc *.json);;All files (*)",
-        )
+            self, "Add container file", "", CONTAINER_FILE_FILTER)
         if path:
             self.addRequested.emit([path])
 
