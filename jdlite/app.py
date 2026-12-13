@@ -220,11 +220,17 @@ def environment_text(settings: Settings | None = None) -> str:
 
 # ------------------------------------------------------------------ single instance
 class InstanceServer:
-    def __init__(self, on_urls) -> None:
-        self.name = f"{APP_NAME}-{os.getuid()}"
+    def __init__(self, on_urls, name: str | None = None) -> None:
+        # Tests pass their own name, so they cannot remove the socket of a
+        # running application with the real per-user name.
+        self.name = name or f"{APP_NAME}-{os.getuid()}"
         self.on_urls = on_urls
         self.server: QLocalServer | None = None
         self._sockets: list[QLocalSocket] = []
+        self._buffers: dict[QLocalSocket, bytearray] = {}
+        self._oversized: set[QLocalSocket] = set()
+        self._stopping = False
+        self._max_message = 16 * 1024 * 1024
 
     def notify_running(self, urls: list[str]) -> bool:
         socket = QLocalSocket()
@@ -260,28 +266,54 @@ class InstanceServer:
         socket.disconnected.connect(lambda: self._closed(socket))
 
     def _read(self, socket: QLocalSocket) -> None:
-        if not socket.isOpen():
+        # A write can arrive in several pieces. Keep every piece until the
+        # sender disconnects, or a split URL would become two bad links.
+        data = bytes(socket.readAll())
+        if not data:
             return
-        data = bytes(socket.readAll()).decode("utf-8", "replace")
-        urls = [line.strip() for line in data.splitlines() if line.strip()]
-        if urls:
-            self.on_urls(urls)
+        buffer = self._buffers.setdefault(socket, bytearray())
+        if len(buffer) + len(data) > self._max_message:
+            # A local client must not grow memory without limit.
+            log.warning("single-instance message is too large; dropping it")
+            self._buffers.pop(socket, None)
+            self._oversized.add(socket)
+            socket.abort()
+            return
+        buffer.extend(data)
 
     def _closed(self, socket: QLocalSocket) -> None:
-        # Data is delivered through readyRead; a closed device must not be read.
+        # During shutdown no message is delivered: it could start analysis
+        # after the window has already gone away.
+        buffered = self._buffers.pop(socket, b"")
         if socket in self._sockets:
             self._sockets.remove(socket)
+        oversized = socket in self._oversized
+        self._oversized.discard(socket)
+        if self._stopping or oversized:
+            socket.deleteLater()
+            return
+        # Flush bytes that arrived with the disconnect, then deliver the whole
+        # message once so a link list stays one batch.
+        data = bytes(socket.readAll())
+        raw = (bytes(buffered) + data).decode("utf-8", "replace")
+        urls = [line.strip() for line in raw.splitlines() if line.strip()]
+        if urls:
+            self.on_urls(urls)
         socket.deleteLater()
 
     def stop(self) -> None:
         """Close the listener and every accepted client before Qt shuts down."""
-        for socket in list(self._sockets):
+        self._stopping = True
+        self._buffers.clear()
+        self._oversized.clear()
+        sockets = list(self._sockets)
+        self._sockets.clear()
+        for socket in sockets:
             try:
                 socket.abort()
                 socket.deleteLater()
             except RuntimeError:  # already deleted by Qt
                 pass
-        self._sockets.clear()
         server, self.server = self.server, None
         if server is not None:
             try:
