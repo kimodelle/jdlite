@@ -5,6 +5,7 @@ operations, and the hand-off into the download manager.
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ os.environ.setdefault("XDG_CONFIG_HOME", str(_TMP / "config"))
 os.environ.setdefault("XDG_CACHE_HOME", str(_TMP / "cache"))
 os.environ.setdefault("XDG_DATA_HOME", str(_TMP / "data"))
 
+from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QDialog  # noqa: E402
 
 from jdlite.accounts import AccountStore  # noqa: E402
@@ -180,6 +182,148 @@ class GrabberFeaturesTest(unittest.TestCase):
                 self.assertEqual(package.folder, "/tmp/elsewhere")
                 self.assertEqual(grabber.set_package_folder(["pkg"], ""), 1)
                 self.assertEqual(package.folder, "")
+            finally:
+                grabber.stop()
+
+
+class GrabberPersistenceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_packages_and_links_survive_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            settings = Settings(download_dir=tmp)
+            accounts = AccountStore(Path(tmp) / "accounts.json")
+            first = LinkGrabber(settings, accounts, store_path=store)
+            try:
+                first._run += 1
+                run = first._run
+                candidate = Candidate.make(
+                    "https://example.com/video.mp4",
+                    name="video.mp4",
+                    size=1234,
+                    engine="ytdlp",
+                    availability="online",
+                    comment="17:14 Example extractor",
+                    referer="https://example.com/page",
+                    meta={
+                        "quality": {"format": "137"},
+                        "media": {"duration": 12},
+                        "cookies": [{"name": "sid", "value": "secret"}],
+                        "headers": {"Cookie": "sid=secret", "X-Test": "ok"},
+                    },
+                )
+                first._events.put(("package", {
+                    "run": run, "key": "pkg", "name": "Package",
+                    "comment": "ready to move",
+                }))
+                first._events.put(("link", {
+                    "run": run, "key": "pkg", "candidate": candidate,
+                }))
+                first._drain()
+                self.assertEqual(first.link_count(), 1)
+                link = first.packages[0].links[0]
+                self.assertEqual(
+                    first.set_package_folder(["pkg"], str(Path(tmp) / "out")), 1)
+
+                QTest.qWait(900)
+                self.assertTrue(store.exists(), "the changed signal must save")
+                saved_text = store.read_text(encoding="utf-8")
+                self.assertNotIn("secret", saved_text)
+                payload = json.loads(saved_text)
+                self.assertEqual(payload["version"], 1)
+                self.assertEqual(len(payload["packages"]), 1)
+                self.assertEqual(store.stat().st_mode & 0o777, 0o600)
+            finally:
+                first.stop()
+
+            second = LinkGrabber(settings, accounts, store_path=store)
+            try:
+                self.assertEqual(second.link_count(), 1)
+                self.assertEqual(len(second.packages), 1)
+                restored_package = second.packages[0]
+                self.assertEqual(restored_package.key, "pkg")
+                self.assertEqual(restored_package.name, "Package")
+                self.assertEqual(restored_package.comment, "ready to move")
+                self.assertEqual(restored_package.folder, str(Path(tmp) / "out"))
+                restored_link = restored_package.links[0]
+                self.assertEqual(restored_link.uid, link.uid)
+                self.assertEqual(restored_link.url, link.url)
+                self.assertEqual(restored_link.name, "video.mp4")
+                self.assertEqual(restored_link.size, 1234)
+                self.assertEqual(restored_link.host, "example.com")
+                self.assertEqual(restored_link.engine, "ytdlp")
+                self.assertEqual(restored_link.availability, "online")
+                self.assertEqual(restored_link.comment, "17:14 Example extractor")
+                self.assertEqual(restored_link.referer, "https://example.com/page")
+                self.assertEqual(
+                    restored_link.meta,
+                    {"quality": {"format": "137"},
+                     "media": {"duration": 12},
+                     "headers": {"X-Test": "ok"}})
+            finally:
+                second.stop()
+
+            third = LinkGrabber(settings, accounts, store_path=store)
+            try:
+                third.clear()
+                self.assertEqual(
+                    json.loads(store.read_text(encoding="utf-8"))["packages"], [])
+            finally:
+                third.stop()
+
+            fourth = LinkGrabber(settings, accounts, store_path=store)
+            try:
+                self.assertEqual(fourth.packages, [])
+                self.assertEqual(fourth.link_count(), 0)
+            finally:
+                fourth.stop()
+
+    def test_cookie_bearing_file_loads_without_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            store.write_text(json.dumps({
+                "version": 1,
+                "packages": [{
+                    "key": "pkg",
+                    "name": "Package",
+                    "links": [{
+                        "url": "https://example.com/video.mp4",
+                        "meta": {
+                            "cookies": [{"name": "sid", "value": "secret"}],
+                            "headers": {"Cookie": "sid=secret", "X-Test": "ok"},
+                        },
+                    }],
+                }],
+            }), encoding="utf-8")
+            grabber = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            try:
+                self.assertEqual(grabber.link_count(), 1)
+                self.assertEqual(
+                    grabber.packages[0].links[0].meta,
+                    {"headers": {"X-Test": "ok"}},
+                )
+            finally:
+                grabber.stop()
+
+    def test_corrupt_saved_state_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            store.write_text("{not json", encoding="utf-8")
+            grabber = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            try:
+                self.assertEqual(grabber.packages, [])
+                self.assertEqual(grabber.link_count(), 0)
             finally:
                 grabber.stop()
 
@@ -671,7 +815,8 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     @contextmanager
-    def _window(self, tmp: str, settings: Settings | None = None):
+    def _window(self, tmp: str, settings: Settings | None = None,
+                grabber_store: Path | None = None):
         settings = settings or Settings(download_dir=tmp)
         settings.tray_enabled = False
         settings.clipboard_monitor = False
@@ -684,7 +829,9 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                 mock.patch("jdlite.ui.mainwindow.save_settings"):
             manager = DownloadManager(
                 settings, AccountStore(Path(tmp) / "accounts.json"), StatsTracker())
-            grabber = LinkGrabber(settings, AccountStore(Path(tmp) / "accounts.json"))
+            grabber = LinkGrabber(
+                settings, AccountStore(Path(tmp) / "accounts.json"),
+                store_path=grabber_store)
             scheduler = Scheduler(ScheduleStore(Path(tmp) / "schedule.json"))
             window = MainWindow(settings, AccountStore(Path(tmp) / "accounts.json"),
                                 StatsTracker(), manager, grabber, scheduler, colors)
@@ -699,6 +846,57 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                 scheduler._timer.stop()
                 window.deleteLater()
                 self.app.processEvents()
+
+    def test_restored_grabber_is_visible_at_window_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            settings = Settings(download_dir=tmp)
+            seed = LinkGrabber(
+                settings, AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store)
+            try:
+                package = GrabPackage(
+                    key="saved", name="Saved package",
+                    links=[GrabLink(url="https://example.com/saved.zip",
+                                    name="saved.zip")],
+                )
+                seed.packages = [package]
+                seed._by_key = {package.key: package}
+                seed.save()
+            finally:
+                seed.stop()
+
+            with self._window(tmp, grabber_store=store) as (window, _manager, grabber):
+                self.assertEqual(grabber.link_count(), 1)
+                self.assertEqual(window.tabs.tabText(1), "LinkGrabber (1)")
+                self.assertEqual(window.grabber_page.tree.topLevelItemCount(), 1)
+                self.assertIn("Saved package",
+                              window.grabber_page.tree.topLevelItem(0).text(0))
+
+    def test_window_close_flushes_new_grab(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            with self._window(tmp, grabber_store=store) as (window, _manager, grabber):
+                package = GrabPackage(
+                    key="closing", name="Closing",
+                    links=[GrabLink(url="https://example.com/closing.zip",
+                                    name="closing.zip")],
+                )
+                grabber.packages = [package]
+                grabber._by_key = {package.key: package}
+                grabber.changed.emit()
+                self.assertFalse(store.exists())
+
+            self.assertTrue(store.exists())
+            reloaded = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store)
+            try:
+                self.assertEqual(reloaded.link_count(), 1)
+                self.assertEqual(reloaded.packages[0].name, "Closing")
+            finally:
+                reloaded.stop()
 
     def test_auto_move_from_finished_clipboard_analysis_respects_filters(self):
         with tempfile.TemporaryDirectory() as tmp:

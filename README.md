@@ -332,11 +332,17 @@ LinkGrabber's view controls.
 |---|---|
 | `~/.config/jdlite/settings.json` | application settings |
 | `~/.config/jdlite/downloads.json` | packages, links, states, partial progress |
+| `~/.config/jdlite/grabber.json` | grabbed packages and links waiting in the LinkGrabber |
 | `~/.config/jdlite/accounts.json` | host accounts (obfuscated if no keyring) |
 | `~/.config/jdlite/schedule.json` | scheduler tasks |
 | `~/.config/jdlite/ui.json` | window layout |
 | `~/.cache/jdlite/logs/jdlite.log` | rotating log file |
 | `~/Downloads/<package>/<file>.part` | in-progress data + `.part.json` resume map |
+
+The LinkGrabber restores its waiting packages and links from `grabber.json` on
+launch. **Clear LinkGrabber** removes them from that file as well. Session
+cookies stay in memory, as they do for the download queue, and are never
+written to this file.
 
 ## How it works
 
@@ -388,7 +394,7 @@ become unverified on the next start instead of staying silently accepted.
 ## Tests
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 311 tests
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests   # 316 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 ```
 

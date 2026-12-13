@@ -21,6 +21,7 @@ from .config import (
     APP_TAGLINE,
     APP_TITLE,
     APP_VERSION,
+    GRABBER_FILE,
     config_dir,
     data_dir,
     log_dir,
@@ -339,7 +340,8 @@ def main(argv: list[str] | None = None) -> int:
     accounts = AccountStore()
     stats = StatsTracker()
     manager = DownloadManager(settings, accounts, stats)
-    grabber = LinkGrabber(settings, accounts)
+    grabber = LinkGrabber(settings, accounts,
+                          store_path=config_dir() / GRABBER_FILE)
     scheduler = Scheduler(ScheduleStore())
     window = MainWindow(settings, accounts, stats, manager, grabber, scheduler, colors)
 

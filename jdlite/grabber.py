@@ -5,6 +5,7 @@ import logging
 import queue
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
@@ -17,8 +18,52 @@ from .extractor import Analyzer, Candidate
 from .models import apply_quality, new_uid
 from .net import format_size, sanitize_filename, ts_source_output_name
 from .plugins import host_label
+from .store import read_json, write_json
 
 log = logging.getLogger(__name__)
+
+GRABBER_VERSION = 1
+SAVE_DELAY_MS = 600
+MAX_PACKAGES = 2000
+MAX_LINKS = 50000
+_SECRET_META_KEYS = {"cookie", "cookies"}
+_SECRET_HEADER_NAMES = {"cookie", "cookie2", "set-cookie"}
+
+
+def _text(value: Any, default: str = "") -> str:
+    """Return a persisted string, or *default* for a non-string value."""
+    return value if isinstance(value, str) else default
+
+
+def _persisted_meta(value: Any) -> Any:
+    """Copy metadata for JSON, without session cookies.
+
+    The analyser keeps a cookie jar in memory for the next download.  The
+    LinkGrabber file must not contain it, or a Cookie header that a crawler
+    rule may have added.  Other non-JSON values become strings so one odd
+    field cannot block the whole save.
+    """
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            lowered = name.lower()
+            if lowered in _SECRET_META_KEYS:
+                continue
+            if lowered == "headers" and isinstance(item, dict):
+                result[name] = {
+                    str(header): _persisted_meta(text)
+                    for header, text in item.items()
+                    if str(header).lower() not in _SECRET_HEADER_NAMES
+                }
+                continue
+            result[name] = _persisted_meta(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_persisted_meta(item) for item in value]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return str(value)
 
 
 @dataclass
@@ -37,6 +82,47 @@ class GrabLink:
     @property
     def display_name(self) -> str:
         return self.name or self.url
+
+    # --------------------------------------------------------------- serialize
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "uid": self.uid,
+            "name": self.name,
+            "size": self.size,
+            "host": self.host,
+            "engine": self.engine,
+            "availability": self.availability,
+            "comment": self.comment,
+            "referer": self.referer,
+            "meta": _persisted_meta(self.meta),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "GrabLink":
+        if not isinstance(data, dict):
+            raise ValueError("grab link is not an object")
+        url = _text(data.get("url")).strip()
+        if not url:
+            raise ValueError("grab link has no URL")
+        size = data.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            size = None
+        meta = data.get("meta")
+        if not isinstance(meta, dict):
+            meta = {}
+        return cls(
+            url=url,
+            uid=_text(data.get("uid")) or new_uid(),
+            name=_text(data.get("name")),
+            size=size,
+            host=_text(data.get("host")) or host_label(url),
+            engine=_text(data.get("engine")) or "http",
+            availability=_text(data.get("availability")) or "unknown",
+            comment=_text(data.get("comment")),
+            referer=_text(data.get("referer")),
+            meta=dict(_persisted_meta(meta)),
+        )
 
 
 @dataclass
@@ -59,6 +145,45 @@ class GrabPackage:
             return ""
         return format_size(self.total_size) if self.total_size else "?"
 
+    # --------------------------------------------------------------- serialize
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "name": self.name,
+            "comment": self.comment,
+            "folder": self.folder,
+            "uid": self.uid,
+            "links": [link.to_dict() for link in self.links],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "GrabPackage":
+        if not isinstance(data, dict):
+            raise ValueError("grab package is not an object")
+        name = _text(data.get("name")) or "Package"
+        key = _text(data.get("key")) or name
+        links: list[GrabLink] = []
+        seen_urls: set[str] = set()
+        raw_links = data.get("links")
+        if isinstance(raw_links, list):
+            for raw in raw_links[:MAX_LINKS]:
+                try:
+                    link = GrabLink.from_dict(raw)
+                except (TypeError, ValueError):
+                    continue
+                if link.url in seen_urls:
+                    continue
+                seen_urls.add(link.url)
+                links.append(link)
+        return cls(
+            key=key,
+            name=name,
+            comment=_text(data.get("comment")),
+            folder=_text(data.get("folder")),
+            uid=_text(data.get("uid")) or new_uid(),
+            links=links,
+        )
+
 
 class LinkGrabber(QObject):
     changed = pyqtSignal()
@@ -66,10 +191,12 @@ class LinkGrabber(QObject):
     finished = pyqtSignal(int)  # number of packages added
 
     def __init__(self, settings: Settings, accounts: AccountStore,
-                 parent: QObject | None = None) -> None:
+                 parent: QObject | None = None,
+                 store_path: Path | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
         self.accounts = accounts
+        self._store_path = Path(store_path) if store_path is not None else None
         self.packages: list[GrabPackage] = []
         self._by_key: dict[str, GrabPackage] = {}
         self._events: queue.Queue = queue.Queue()
@@ -81,6 +208,13 @@ class LinkGrabber(QObject):
         self.last_added_uids: list[str] = []
         self.last_merge_error = ""
         self._busy = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(SAVE_DELAY_MS)
+        self._save_timer.timeout.connect(self.save)
+        self._stopped = False
+        self._load()
+        self.changed.connect(self._schedule_save)
         self._timer = QTimer(self)
         self._timer.setInterval(200)
         self._timer.timeout.connect(self._drain)
@@ -105,6 +239,7 @@ class LinkGrabber(QObject):
         self.packages.clear()
         self._by_key.clear()
         self.changed.emit()
+        self.save()
 
     def remove_links(self, uids: set[str]) -> None:
         changed = False
@@ -123,6 +258,7 @@ class LinkGrabber(QObject):
         self.packages = kept
         if changed:
             self.changed.emit()
+            self.save()
 
     def find_link(self, uid: str) -> tuple[GrabPackage, GrabLink] | None:
         for package in self.packages:
@@ -217,6 +353,7 @@ class LinkGrabber(QObject):
             merged += 1
         if merged:
             self.changed.emit()
+            self.save()
         return merged
 
     def selected_items(self, uids: set[str]) -> list[dict]:
@@ -247,6 +384,87 @@ class LinkGrabber(QObject):
     def stop(self) -> None:
         if self._analyzer is not None:
             self._analyzer.stop()
+        if self._stopped:
+            return
+        self._stopped = True
+        self.save()
+
+    # ------------------------------------------------------------------ persistence
+    def save(self) -> None:
+        """Write the current grabbed packages, including an empty list."""
+        if self._store_path is None:
+            return
+        self._save_timer.stop()
+        payload = {
+            "version": GRABBER_VERSION,
+            "packages": [package.to_dict() for package in self.packages
+                         if package.links],
+        }
+        try:
+            write_json(self._store_path, payload, mode=0o600)
+        except (TypeError, ValueError) as exc:
+            # Bad metadata must never stop a quit or break the LinkGrabber.
+            log.warning("could not save the LinkGrabber: %s", exc)
+
+    def _schedule_save(self) -> None:
+        if (self._store_path is not None and not self._stopped
+                and not self._save_timer.isActive()):
+            self._save_timer.start()
+
+    def _load(self) -> None:
+        if self._store_path is None:
+            return
+        data = read_json(self._store_path, {})
+        if not isinstance(data, dict):
+            return
+        version = data.get("version")
+        if isinstance(version, int) and version > GRABBER_VERSION:
+            log.warning("grabber.json version %s is newer than %s; "
+                        "loading the known fields", version, GRABBER_VERSION)
+        raw_packages = data.get("packages", [])
+        if not isinstance(raw_packages, list):
+            return
+        truncated = len(raw_packages) > MAX_PACKAGES
+        packages: list[GrabPackage] = []
+        by_key: dict[str, GrabPackage] = {}
+        used_uids: set[str] = set()
+        total_links = 0
+        for raw in raw_packages[:MAX_PACKAGES]:
+            try:
+                package = GrabPackage.from_dict(raw)
+            except (TypeError, ValueError):
+                continue
+            links: list[GrabLink] = []
+            for link in package.links:
+                if total_links >= MAX_LINKS:
+                    break
+                if link.uid in used_uids:
+                    link.uid = new_uid()
+                used_uids.add(link.uid)
+                links.append(link)
+                total_links += 1
+            if not links:
+                continue
+            package.links = links
+            if package.key in by_key:
+                base = package.key
+                number = 2
+                while f"{base} ({number})" in by_key:
+                    number += 1
+                package.key = f"{base} ({number})"
+            packages.append(package)
+            by_key[package.key] = package
+            if total_links >= MAX_LINKS:
+                truncated = True
+                break
+        self.packages = packages
+        self._by_key = by_key
+        if truncated:
+            log.warning("grabber.json was truncated to %s package(s) and %s link(s)",
+                        len(packages), total_links)
+        if packages:
+            log.info("restored %s grabbed package(s), %s link(s)",
+                     len(packages), total_links)
 
     # ------------------------------------------------------------------ analysis
     def _start(self, urls: list[str]) -> None:

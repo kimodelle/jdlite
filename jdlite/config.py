@@ -65,6 +65,7 @@ DEFAULT_USER_AGENT = (
 
 CONFIG_FILE = "settings.json"
 DOWNLOADS_FILE = "downloads.json"
+GRABBER_FILE = "grabber.json"
 ACCOUNTS_FILE = "accounts.json"
 SCHEDULE_FILE = "schedule.json"
 UI_FILE = "ui.json"

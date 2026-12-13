@@ -15,12 +15,18 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
-def write_json(path: Path, data: Any) -> None:
+def write_json(path: Path, data: Any, *, mode: int | None = None) -> None:
     path = Path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as handle:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     mode if mode is not None else 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if mode is not None:
+                # The caller needs an exact mode (for example a private state
+                # file); otherwise keep the usual umask behaviour.
+                os.fchmod(handle.fileno(), mode)
             json.dump(data, handle, indent=2, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
