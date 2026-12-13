@@ -83,12 +83,10 @@ def _ask_name(parent: QWidget, title: str, label: str, text: str) -> str | None:
     edit = dialog.findChild(QLineEdit)
     if edit is not None:
         width = edit.fontMetrics().horizontalAdvance(text) + 40
-        screen = parent.screen() if parent is not None else QApplication.primaryScreen()
-        if screen is not None:
-            width = min(width, screen.availableGeometry().width() - 180)
-        edit.setMinimumWidth(max(320, width))
+        available = parent.screen().availableGeometry().width()
+        edit.setMinimumWidth(max(320, min(width, available - 180)))
     accepted = dialog.exec() == QDialog.DialogCode.Accepted
-    name = dialog.textValue()
+    name = dialog.textValue().strip()
     dialog.deleteLater()
     return name if accepted else None
 
@@ -773,8 +771,8 @@ class MainWindow(QMainWindow):
             return
         _package, link = found
         name = _ask_name(self, "Rename file", "File name:", link.display_name)
-        if name and name.strip():
-            self.grabber.rename_link(uid, name.strip())
+        if name:
+            self.grabber.rename_link(uid, name)
 
     def _prompt_quality(self, link) -> dict | None:
         """Open the quality picker for one link, or explain why it cannot."""
@@ -916,8 +914,8 @@ class MainWindow(QMainWindow):
         if package is None:
             return
         name = _ask_name(self, "Rename package", "Package name:", package.name)
-        if name and name.strip():
-            self.manager.rename_package(package_uid, name.strip())
+        if name:
+            self.manager.rename_package(package_uid, name)
 
     def _rename_file(self, uid: str) -> None:
         found = self.manager.lookup(uid)
@@ -925,11 +923,9 @@ class MainWindow(QMainWindow):
             return
         link = found[1]
         name = _ask_name(self, "Rename file", "File name:", link.display_name)
-        if not name or not name.strip():
+        if not name or name == link.display_name:
             return
-        if name.strip() == link.display_name:
-            return
-        if not self.manager.rename_link(uid, name.strip()):
+        if not self.manager.rename_link(uid, name):
             self.statusBar().showMessage(
                 "Rename is only available before download data is written", 5000)
 
