@@ -1,8 +1,10 @@
 """LinkGrabber: holds analysed candidates until the user moves them over."""
 from __future__ import annotations
 
+import fcntl
 import logging
 import queue
+import shutil
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -206,6 +208,7 @@ class LinkGrabber(QObject):
         self.settings = settings
         self.accounts = accounts
         self._store_path = Path(store_path) if store_path is not None else None
+        self._generation = 0
         self.packages: list[GrabPackage] = []
         self._by_key: dict[str, GrabPackage] = {}
         self._events: queue.Queue = queue.Queue()
@@ -251,7 +254,7 @@ class LinkGrabber(QObject):
         self.packages.clear()
         self._by_key.clear()
         self.changed.emit()
-        self.save()
+        self.save(force=True)
 
     def remove_links(self, uids: set[str]) -> None:
         changed = False
@@ -270,7 +273,9 @@ class LinkGrabber(QObject):
         self.packages = kept
         if changed:
             self.changed.emit()
-            self.save()
+            # Removing the last link is an explicit user action, so it may
+            # write an empty store.  Background saves stay guarded.
+            self.save(force=True)
 
     def find_link(self, uid: str) -> tuple[GrabPackage, GrabLink] | None:
         for package in self.packages:
@@ -402,8 +407,48 @@ class LinkGrabber(QObject):
         self.save()
 
     # ------------------------------------------------------------------ persistence
-    def save(self) -> None:
-        """Write the current grabbed packages, including an empty list."""
+    @staticmethod
+    def _has_packages(data: Any) -> bool:
+        if not isinstance(data, dict):
+            return False
+        packages = data.get("packages", [])
+        if not isinstance(packages, list):
+            return False
+        return any(isinstance(package, dict) and package.get("links")
+                   for package in packages)
+
+    def _disk_state(self) -> tuple[bool, int]:
+        data = read_json(self._store_path, {})
+        generation = data.get("generation", 0) if isinstance(data, dict) else 0
+        if isinstance(generation, bool) or not isinstance(generation, int) \
+                or generation < 0:
+            generation = 0
+        return self._has_packages(data), generation
+
+    def _backup_store(self) -> None:
+        """Keep the previous non-empty file so a bad save can be recovered."""
+        if self._store_path is None or not self._store_path.exists():
+            return
+        backup = self._store_path.with_name(self._store_path.name + ".bak")
+        try:
+            current = read_json(self._store_path, {})
+            previous = read_json(backup, {}) if backup.exists() else {}
+            if not self._has_packages(current) and self._has_packages(previous):
+                # A clear wrote an empty current file.  Keep the last good
+                # backup instead of replacing it during the following stop.
+                return
+            shutil.copy2(self._store_path, backup)
+        except OSError as exc:
+            log.warning("could not back up the LinkGrabber: %s", exc)
+
+    def save(self, *, force: bool = False) -> None:
+        """Write the grabbed packages, but never let a stale or empty state win.
+
+        A loaded store can become empty through a bug, a stale second writer,
+        or an interrupted startup.  Only an explicit clear/remove action may
+        replace a non-empty file with an empty one.  A generation check and a
+        file lock stop two loaded instances from reviving stale data.
+        """
         if self._store_path is None:
             return
         self._save_timer.stop()
@@ -412,8 +457,39 @@ class LinkGrabber(QObject):
             "packages": [package.to_dict() for package in self.packages
                          if package.links],
         }
+        lock_path = self._store_path.with_name(self._store_path.name + ".lock")
         try:
-            write_json(self._store_path, payload, mode=0o600)
+            with open(lock_path, "a+", encoding="utf-8") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    disk_has_packages, disk_generation = self._disk_state()
+                    if disk_generation != self._generation:
+                        log.warning(
+                            "refusing stale LinkGrabber save: disk generation %s, "
+                            "loaded generation %s",
+                            disk_generation, self._generation)
+                        return
+                    if not force and not payload["packages"] and disk_has_packages:
+                        log.warning(
+                            "refusing to replace a non-empty LinkGrabber with an empty one")
+                        return
+                    self._backup_store()
+                    next_generation = self._generation + 1
+                    payload["generation"] = next_generation
+                    write_json(self._store_path, payload, mode=0o600)
+                    # write_json keeps the old file when a rename fails.  Do
+                    # not advance the in-memory generation unless the new
+                    # file is really on disk, or the next save would look
+                    # stale and never retry.
+                    _, written_generation = self._disk_state()
+                    if written_generation == next_generation:
+                        self._generation = next_generation
+                    else:
+                        log.warning("LinkGrabber save did not reach the disk")
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        except OSError as exc:
+            log.warning("could not lock or save the LinkGrabber: %s", exc)
         except (TypeError, ValueError) as exc:
             # Bad metadata must never stop a quit or break the LinkGrabber.
             log.warning("could not save the LinkGrabber: %s", exc)
@@ -429,6 +505,10 @@ class LinkGrabber(QObject):
         data = read_json(self._store_path, {})
         if not isinstance(data, dict):
             return
+        generation = data.get("generation", 0)
+        if isinstance(generation, int) and not isinstance(generation, bool) \
+                and generation >= 0:
+            self._generation = generation
         version = data.get("version")
         if isinstance(version, int) and version > GRABBER_VERSION:
             log.warning("grabber.json version %s is newer than %s; "

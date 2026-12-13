@@ -286,6 +286,123 @@ class GrabberPersistenceTest(unittest.TestCase):
             finally:
                 fourth.stop()
 
+    def test_empty_background_save_keeps_a_non_empty_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            store.write_text(json.dumps({
+                "version": 1,
+                "packages": [{
+                    "key": "seed",
+                    "name": "Seed package",
+                    "links": [{"url": "https://example.com/seed.bin",
+                               "name": "seed.bin"}],
+                }],
+            }), encoding="utf-8")
+            grabber = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            self.assertEqual(grabber.link_count(), 1)
+            # Simulate a stale or buggy writer that holds an empty list while
+            # the disk still has the user's grabbed links.
+            grabber.packages.clear()
+            grabber._by_key.clear()
+            grabber.save()
+            saved = json.loads(store.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["packages"]), 1)
+            grabber.stop()
+            saved = json.loads(store.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["packages"]), 1)
+
+    def test_clear_writes_empty_but_keeps_the_previous_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            store.write_text(json.dumps({
+                "version": 1,
+                "packages": [{
+                    "key": "seed",
+                    "name": "Seed package",
+                    "links": [{"url": "https://example.com/seed.bin",
+                               "name": "seed.bin"}],
+                }],
+            }), encoding="utf-8")
+            grabber = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            grabber.clear()
+            saved = json.loads(store.read_text(encoding="utf-8"))
+            self.assertEqual(saved["packages"], [])
+            backup = Path(str(store) + ".bak")
+            self.assertTrue(backup.exists(), "clear did not keep a backup")
+            grabber.stop()
+            old = json.loads(backup.read_text(encoding="utf-8"))
+            self.assertEqual(len(old["packages"]), 1,
+                             "stop overwrote the last non-empty backup")
+
+    def test_stale_writer_cannot_revive_after_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            store.write_text(json.dumps({
+                "version": 1,
+                "packages": [{
+                    "key": "seed",
+                    "name": "Seed package",
+                    "links": [{"url": "https://example.com/seed.bin",
+                               "name": "seed.bin"}],
+                }],
+            }), encoding="utf-8")
+            first = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            second = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            try:
+                self.assertEqual(first.link_count(), 1)
+                self.assertEqual(second.link_count(), 1)
+                first.clear()
+                self.assertEqual(
+                    json.loads(store.read_text(encoding="utf-8"))["packages"], [])
+                # The second instance still holds its pre-clear package list.
+                # Its save must not bring the cleared entries back.
+                second.save()
+                self.assertEqual(
+                    json.loads(store.read_text(encoding="utf-8"))["packages"], [])
+            finally:
+                first.stop()
+                second.stop()
+
+    def test_interrupted_replace_keeps_the_previous_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            store.write_text(json.dumps({
+                "version": 1,
+                "packages": [{
+                    "key": "seed",
+                    "name": "Seed package",
+                    "links": [{"url": "https://example.com/seed.bin",
+                               "name": "seed.bin"}],
+                }],
+            }), encoding="utf-8")
+            original = store.read_text(encoding="utf-8")
+            grabber = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            with mock.patch("jdlite.store.os.replace",
+                            side_effect=OSError("interrupted")):
+                grabber.save()
+            self.assertEqual(store.read_text(encoding="utf-8"), original)
+            grabber.stop()
+
     def test_cookie_bearing_file_loads_without_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "grabber.json"
