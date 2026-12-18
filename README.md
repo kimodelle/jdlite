@@ -301,7 +301,7 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
 1. Copy a link (the clipboard monitor grabs it), or press **Add links** /
    drag URLs onto the window, or pick a container file.
 2. **LinkGrabber** analyses each link: host, size, availability, and for pages
-   it lists every media/archive link (title becomes the package name). Every
+   it lists every media/archive link (the page title becomes the package name). A missing title, or a title that is only the host name, uses a name built from the URL with a short hash, so untitled pages stay in separate folders. Hugging Face repository links always use their repository name as the package folder. Models use `owner - model`; datasets, spaces, kernels and containers keep their kind prefix, such as `datasets - owner - dataset` or `kernels - owner - kernel`. All pages and files of one repository share that folder; different repositories never share one. Other Hugging Face pages use the URL-based name with a short hash, so pages with the same generic title stay separate. On Hugging Face pages, repository viewer and navigation links (`/blob/`, `/tree/`, `/commits/`, `/blame/`, `/edit/`, `/delete/`) are skipped as download files; all `/resolve/` and `/raw/` file links become downloads, whatever their extension. Every
    page URL is matched against the installed yt-dlp release's extractor set;
    matching roots and container links go straight to the yt-dlp engine, matching page links are
    verified with a bounded metadata probe (or its page is crawled when it has no
@@ -446,7 +446,7 @@ PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 55 extract
 TMP=$(mktemp -d)
 XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" \
 XDG_DATA_HOME="$TMP/data" PYTHONPATH=. \
-    python3 -m unittest discover -s tests -t tests                 # 447 tests
+    python3 -m unittest discover -s tests -t tests                 # 451 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 PYTHONPATH=. python3 tests/ui_desktop.py tray                 # real tray host
 JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \

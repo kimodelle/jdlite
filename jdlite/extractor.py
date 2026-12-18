@@ -44,8 +44,14 @@ from .net import (
     url_extension,
 )
 from .plugins import (
+    domain_of,
     engine_for,
+    fallback_package_name,
     host_label,
+    huggingface_package_name,
+    is_huggingface_file_link,
+    is_huggingface_host,
+    is_huggingface_page_link,
     is_media_site,
     looks_like_playlist_url,
     playlist_hint,
@@ -509,6 +515,25 @@ class Analyzer:
         self._emit_events(kind, **payload)
 
     @staticmethod
+    def _package_name(url: str, title: str = "", package_hint: str = "") -> str:
+        """Package folder name: hint, Hugging Face repo, title, or URL."""
+        if package_hint:
+            return package_hint
+        hf_name = huggingface_package_name(url)
+        if hf_name:
+            return hf_name
+        if is_huggingface_host(url):
+            # Non-repository Hugging Face pages can share a generic site title
+            # (for example two model search pages). Keep the URL-based name
+            # with its short hash so those pages stay in separate folders.
+            return fallback_package_name(url)
+        title = (title or "").strip()
+        if title.casefold() in (host_label(url).casefold(),
+                                domain_of(url).casefold()):
+            title = ""
+        return title or fallback_package_name(url)
+
+    @staticmethod
     def _rewrite_candidate(candidate: Candidate, new_url: str) -> None:
         """Move a candidate to its rule target and refresh URL-derived fields."""
         old_url = candidate.url
@@ -621,7 +646,9 @@ class Analyzer:
         key = root
         label = host_label(root)
         self._emit("status", text=f"Checking {index}/{total}: {label}")
-        self._emit("package", key=key, name=package_hint or label, source=root)
+        self._emit("package", key=key,
+                   name=self._package_name(root, package_hint=package_hint),
+                   source=root)
 
         metadata_tried = False
         if is_media_site(root):
@@ -758,7 +785,8 @@ class Analyzer:
             # optional). Let the crawler find the page's ordinary links.
             raise JobError("yt-dlp returned no downloadable media")
         if info.get("_type") == "playlist" and self.settings.expand_playlists:
-            name = package_hint or info.get("title") or "Playlist"
+            name = self._package_name(
+                root, str(info.get("title") or ""), package_hint)
             self._emit("package", key=key, name=name, source=root,
                        comment=f"{len(info.get('entries') or [])} entries")
             for entry in playlist_entries(info):
@@ -775,10 +803,11 @@ class Analyzer:
                 ))
             return
         description = describe_media(info)
+        name = self._package_name(root, description["title"], package_hint)
         if package_hint:
-            self._emit("package", key=key, name=package_hint, source=root)
+            self._emit("package", key=key, name=name, source=root)
         else:
-            self._emit("package", key=key, name=description["title"],
+            self._emit("package", key=key, name=name,
                        source=root, comment=description["uploader"])
         comment_bits = []
         if description["duration"]:
@@ -814,6 +843,15 @@ class Analyzer:
     def _keep_extractor_link(self, url: str) -> bool:
         """Keep a page link that a site-specific yt-dlp extractor owns."""
         return self._is_probe_candidate(url) and bool(self._extractor_for(url))
+
+    def _keep_page_link(self, url: str) -> bool:
+        """Keep a crawled link owned by an extractor or Hugging Face.
+
+        Hugging Face ``/resolve/`` and ``/raw/`` links are real files whatever
+        their extension, so they survive the media extension filter too.
+        """
+        return (self._keep_extractor_link(url)
+                or is_huggingface_file_link(url))
 
     @staticmethod
     def _is_probe_candidate(url: str) -> bool:
@@ -1055,7 +1093,7 @@ class Analyzer:
     def _root_page(self, root: str, key: str, probe: Probe, package_hint: str,
                    *, no_links_status: bool = True) -> bool:
         title, links, probe_more, embeds, explicit = self._crawl(probe.url or root)
-        name = package_hint or title or host_label(root)
+        name = self._package_name(root, title, package_hint)
         comment = f"{len(links)} link(s) found" if links else ""
         self._emit("package", key=key, name=name, source=root, comment=comment)
         if not links and not probe_more and not embeds:
@@ -1136,7 +1174,14 @@ class Analyzer:
             text, response.url or url,
             allow_all=self.settings.grab_all_page_links,
             limit=self.settings.max_crawl_links,
-            keep=self._keep_extractor_link, transform=rule_url)
+            keep=self._keep_page_link, transform=rule_url)
+
+        def file_link(link: str) -> bool:
+            return not is_huggingface_page_link(link)
+
+        links = [link for link in links if file_link(link)]
+        embeds = [link for link in embeds if file_link(link)]
+        explicit = [link for link in explicit if file_link(link)]
         probe_more: list[str] = []
         if self.settings.ytdlp_probe and not self.settings.grab_all_page_links:
             _title, all_links = crawl_html(text, response.url or url, allow_all=True,
@@ -1144,7 +1189,8 @@ class Analyzer:
                                            transform=rule_url)
             seen = set(links)
             probe_more = [candidate for candidate in all_links
-                          if candidate not in seen and self._is_probe_candidate(candidate)]
+                          if candidate not in seen and self._is_probe_candidate(candidate)
+                          and file_link(candidate)]
             probe_more.sort(key=self._probe_priority)
             # The root probe already owns one budget slot; reserve the rest
             # for the highest-priority page links so navigation cannot starve
@@ -1157,6 +1203,10 @@ class Analyzer:
         if self._stop.is_set():
             return
         url, _headers = self._apply_rules(url)
+        if is_huggingface_page_link(url):
+            # Hugging Face viewer/navigation links are HTML pages, not files.
+            # The /resolve/ or /raw/ link is the real download candidate.
+            return
         if is_media_site(url):
             self._emit("link", key=key, candidate=Candidate.make(
                 url, engine="ytdlp", comment="page link", referer=referer,

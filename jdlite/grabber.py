@@ -19,7 +19,7 @@ from .destinations import (effective_folder as effective_destination,
 from .extractor import Analyzer, Candidate
 from .models import apply_quality, new_uid
 from .net import format_size, sanitize_filename, ts_source_output_name
-from .plugins import host_label
+from .plugins import host_label, package_name_for_url
 from .store import read_json, write_json
 
 log = logging.getLogger(__name__)
@@ -652,7 +652,8 @@ class LinkGrabber(QObject):
                 candidate: Candidate = payload.get("candidate")
                 if candidate is None:
                     continue
-                package = self._package_for(key, host_label(candidate.url))
+                package = self._package_for(
+                    key, package_name_for_url(candidate.url))
                 if any(link.url == candidate.url for link in package.links):
                     continue
                 media = candidate.meta.get("media")

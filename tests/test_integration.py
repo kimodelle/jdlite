@@ -181,6 +181,317 @@ class AnalyzerTest(unittest.TestCase):
             self.assertTrue(sized and sized[0].size == len(PAYLOAD))
             self.assertTrue(all(c.host for c in candidates))
 
+    def test_huggingface_package_names_use_repo_and_stay_separate(self):
+        from jdlite.net import Probe
+        from jdlite.plugins import fallback_package_name, huggingface_package_name
+
+        # Underscores and route prefixes must not collide after sanitizing.
+        self.assertEqual(
+            huggingface_package_name("https://huggingface.co/a_b/c"),
+            "a_b - c")
+        self.assertEqual(
+            huggingface_package_name("https://huggingface.co/a/b_c"),
+            "a - b_c")
+        self.assertEqual(
+            huggingface_package_name("https://huggingface.co/datasets_x/y"),
+            "datasets_x - y")
+        self.assertEqual(
+            huggingface_package_name("https://huggingface.co/datasets/x/y"),
+            "datasets - x - y")
+        self.assertEqual(
+            huggingface_package_name(
+                "https://huggingface.co/../../etc/passwd"), "")
+        self.assertEqual(
+            huggingface_package_name("https://huggingface.co/audio/something"),
+            "")
+        self.assertEqual(
+            huggingface_package_name(
+                "https://huggingface.co/kernels/amd/aiter-flash-attn"),
+            "kernels - amd - aiter-flash-attn")
+        self.assertEqual(
+            huggingface_package_name(
+                "https://huggingface.co/kernels/amd/aiter-flash-attn-ck"),
+            "kernels - amd - aiter-flash-attn-ck")
+        self.assertEqual(
+            huggingface_package_name(
+                "https://huggingface.co/containers/meilisearch/meilisearch"),
+            "containers - meilisearch - meilisearch")
+        self.assertEqual(
+            huggingface_package_name("https://huggingface.co/hardware/a10"), "")
+        self.assertEqual(
+            huggingface_package_name("https://huggingface.co/inference/models"),
+            "")
+        self.assertEqual(
+            huggingface_package_name(
+                "https://huggingface.co/front/build/kube-5b43259/index.js"),
+            "")
+        self.assertEqual(
+            huggingface_package_name(
+                "https://huggingface.co/avatars/600997fb731233b499672cbd.svg"),
+            "")
+
+        page_urls = [
+            "https://huggingface.co/acme/model-one",
+            "https://huggingface.co/acme/model-two/tree/main/subdir",
+            "https://huggingface.co/datasets/acme/data-one",
+            "https://huggingface.co/spaces/acme/demo",
+            "https://huggingface.co/kernels/amd/aiter-flash-attn",
+            "https://huggingface.co/kernels/amd/aiter-flash-attn-ck",
+            "https://huggingface.co/containers/meilisearch/meilisearch",
+            "https://hf.co/acme/short-model",
+        ]
+        resolve_one = (
+            "https://huggingface.co/acme/model-one/resolve/main/weights.bin")
+        resolve_two = (
+            "https://huggingface.co/acme/model-two/resolve/main/weights.bin")
+        resolve_three = (
+            "https://huggingface.co/kernels/amd/aiter-flash-attn/resolve/main/kernel.bin")
+        resolve_four = (
+            "https://huggingface.co/containers/meilisearch/meilisearch/resolve/main/config.json")
+        expected = {
+            page_urls[0]: "acme - model-one",
+            page_urls[1]: "acme - model-two",
+            page_urls[2]: "datasets - acme - data-one",
+            page_urls[3]: "spaces - acme - demo",
+            page_urls[4]: "kernels - amd - aiter-flash-attn",
+            page_urls[5]: "kernels - amd - aiter-flash-attn-ck",
+            page_urls[6]: "containers - meilisearch - meilisearch",
+            page_urls[7]: "acme - short-model",
+            resolve_one: "acme - model-one",
+            resolve_two: "acme - model-two",
+            resolve_three: "kernels - amd - aiter-flash-attn",
+            resolve_four: "containers - meilisearch - meilisearch",
+        }
+        listing_urls = [
+            "https://huggingface.co/models?search=gpt2",
+            "https://huggingface.co/models?search=bert",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(download_dir=tmp)
+            settings.use_ytdlp_extractors = False
+            settings.ytdlp_probe = False
+            events: list[tuple[str, dict]] = []
+            analyzer = Analyzer(
+                settings, AccountStore(Path(tmp) / "accounts.json"),
+                lambda kind, **payload: events.append((kind, payload)))
+
+            def fake_probe(url, referer=""):
+                binary = "/resolve/" in url
+                return Probe(
+                    url=url, status=200,
+                    content_type=("application/octet-stream" if binary
+                                  else "text/html"),
+                    size=128 if binary else 0, ranges=True)
+
+            with patch.object(analyzer, "_probe", side_effect=fake_probe), \
+                    patch.object(
+                        analyzer, "_crawl",
+                        return_value=("Scraped Title", [], [], [], [])):
+                analyzer.run(list(expected) + listing_urls)
+
+            names_by_source: dict[str, set[str]] = {}
+            for kind, payload in events:
+                if kind == "package":
+                    source = str(payload.get("source"))
+                    names_by_source.setdefault(source, set()).add(
+                        str(payload.get("name")))
+            for url, name in expected.items():
+                self.assertEqual(names_by_source.get(url), {name})
+            all_names = {name for names in names_by_source.values()
+                         for name in names}
+            self.assertNotIn("huggingface.co", all_names)
+            self.assertNotIn("Scraped Title", all_names)
+            listing_names = [next(iter(names_by_source[url]))
+                             for url in listing_urls]
+            self.assertEqual(
+                listing_names,
+                [fallback_package_name(url) for url in listing_urls])
+            self.assertNotEqual(listing_names[0], listing_names[1])
+            self.assertNotIn("Models", " ".join(listing_names))
+
+            # Moving Hugging Face repositories creates separate folders.
+            resolve_urls = (resolve_one, resolve_two,
+                            resolve_three, resolve_four)
+            candidates = {
+                str(payload.get("key")): payload["candidate"]
+                for kind, payload in events
+                if kind == "link" and payload.get("key") in resolve_urls
+            }
+            self.assertEqual(set(candidates), set(resolve_urls))
+            with patch.object(
+                    DownloadManager, "_store_path",
+                    return_value=Path(tmp) / "downloads.json"):
+                manager = DownloadManager(
+                    settings, AccountStore(Path(tmp) / "accounts.json"),
+                    StatsTracker())
+                try:
+                    for key, candidate in candidates.items():
+                        manager.add_from_grab(
+                            next(iter(names_by_source[key])),
+                            [{"url": candidate.url, "name": candidate.name,
+                              "size": candidate.size, "host": candidate.host,
+                              "engine": candidate.engine,
+                              "comment": candidate.comment,
+                              "referer": candidate.referer,
+                              "meta": candidate.meta}])
+                    folders = {
+                        Path(link.path).parent.name
+                        for _package, link in manager.iter_links()
+                    }
+                    self.assertEqual(
+                        folders,
+                        {"acme - model-one", "acme - model-two",
+                         "kernels - amd - aiter-flash-attn",
+                         "containers - meilisearch - meilisearch"})
+                finally:
+                    manager.shutdown()
+
+    def test_huggingface_blob_page_links_are_not_file_downloads(self):
+        from jdlite.net import Probe
+        from jdlite.plugins import is_huggingface_page_link
+
+        page_links = [
+            "https://huggingface.co/acme/model/blob/main/config.json",
+            "https://huggingface.co/datasets/acme/data/blob/main/config.json",
+            "https://hf.co/containers/acme/app/blob/main/config.json",
+            "https://huggingface.co/acme/model/commits/main/config.json",
+            "https://huggingface.co/acme/model/blame/main/config.json",
+            "https://huggingface.co/acme/model/edit/main/config.json",
+            "https://huggingface.co/acme/model/delete/main/config.json",
+            "https://huggingface.co/acme/model/tree/main/dir.json",
+        ]
+        for url in page_links:
+            self.assertTrue(is_huggingface_page_link(url), url)
+        for url in (
+            "https://huggingface.co/acme/model/resolve/main/config.json",
+            "https://huggingface.co/acme/model/raw/main/config.json",
+            "https://example.com/acme/model/blob/main/config.json",
+            "https://huggingface.co/hardware/a10",
+        ):
+            self.assertFalse(is_huggingface_page_link(url), url)
+
+        base = "https://huggingface.co/acme/model"
+        blob_model = f"{base}/blob/main/config.json"
+        resolve_model = f"{base}/resolve/main/config.json?download=true"
+        raw_model = f"{base}/raw/main/config.json"
+        blob_dataset = (
+            "https://huggingface.co/datasets/acme/data/blob/main/config.json")
+        resolve_dataset = (
+            "https://huggingface.co/datasets/acme/data/resolve/main/config.json?download=true")
+        viewer_links = "".join(
+            f'<a href="{base}/{route}/main/config.json">{route}</a>'
+            for route in ("commits", "blame", "edit", "delete"))
+        tree_page = (
+            "<html><head><title>acme/model at main</title></head><body>"
+            f'<a href="{blob_model}">view model file</a>'
+            f'<a href="{resolve_model}">download model file</a>'
+            f'<a href="{blob_dataset}">view dataset file</a>'
+            f'<a href="{resolve_dataset}">download dataset file</a>'
+            f"{viewer_links}</body></html>"
+        ).encode()
+        blob_page = (
+            "<html><head><title>config.json at main</title></head><body>"
+            f'<a href="{blob_model}">view</a>'
+            f'<a href="{resolve_model}">download</a>'
+            f'<a href="{raw_model}">raw</a>'
+            f"{viewer_links}</body></html>"
+        ).encode()
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(
+                PAYLOAD, pages={"/tree": tree_page, "/blob": blob_page}) as server:
+            settings = Settings(download_dir=tmp)
+            settings.use_ytdlp_extractors = False
+            settings.ytdlp_probe = False
+            events: list[tuple[str, dict]] = []
+            analyzer = Analyzer(
+                settings, AccountStore(Path(tmp) / "accounts.json"),
+                lambda kind, **payload: events.append((kind, payload)))
+
+            def fake_probe(url, referer=""):
+                if url.startswith(server.base):
+                    return Probe(url=url, status=200, content_type="text/html",
+                                 size=1024)
+                return Probe(url=url, status=200, size=64)
+
+            with patch.object(analyzer, "_probe", side_effect=fake_probe):
+                analyzer.run([server.url("/tree"), server.url("/blob")])
+            urls_by_key: dict[str, set[str]] = {}
+            for kind, payload in events:
+                if kind == "link":
+                    urls_by_key.setdefault(str(payload.get("key")), set()).add(
+                        payload["candidate"].url)
+            self.assertEqual(urls_by_key.get(server.url("/tree")),
+                             {resolve_model, resolve_dataset})
+            self.assertEqual(urls_by_key.get(server.url("/blob")),
+                             {resolve_model, raw_model})
+
+    def test_huggingface_tree_page_includes_all_resolve_file_links(self):
+        base = "https://huggingface.co/acme/model"
+        resolve_files = (
+            "model.safetensors", "merges.txt", "tf_model.h5", "config.json")
+        file_links = []
+        for name in resolve_files:
+            file_links.extend([
+                f'<a href="{base}/resolve/main/{name}?download=true">download</a>',
+                f'<a href="{base}/blob/main/{name}">view</a>',
+                f'<a href="{base}/edit/main/{name}">edit</a>',
+            ])
+        tree_page = (
+            "<html><head><title>acme/model at main</title></head><body>"
+            + "".join(file_links) + "</body></html>"
+        ).encode()
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(
+                PAYLOAD, pages={"/tree": tree_page}) as server:
+            analyzer = Analyzer(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                lambda *args, **kwargs: None)
+            _title, links, _probe, _embeds, _explicit = analyzer._crawl(
+                server.url("/tree"))
+            expected = {
+                f"{base}/resolve/main/{name}?download=true"
+                for name in resolve_files
+            }
+            self.assertEqual(set(links), expected)
+
+    def test_untitled_pages_get_unique_url_based_package_names(self):
+        page = b"<html><body>No title on this page.</body></html>"
+        host_titled = b"<html><head><title>127.0.0.1</title></head><body>"
+        host_titled += b"Host name is not a page name.</body></html>"
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(
+                PAYLOAD, pages={"/first": page, "/second": page,
+                                "/search": page,
+                                "/host-title": host_titled}) as server:
+            settings = Settings(download_dir=tmp)
+            settings.use_ytdlp_extractors = False
+            settings.ytdlp_probe = False
+            events: list[tuple[str, dict]] = []
+            analyzer = Analyzer(
+                settings, AccountStore(Path(tmp) / "accounts.json"),
+                lambda kind, **payload: events.append((kind, payload)))
+            urls = [
+                server.url("/first"),
+                server.url("/second"),
+                server.url("/search?id=1"),
+                server.url("/search?id=2"),
+                server.url("/host-title"),
+            ]
+            analyzer.run(urls)
+            names_by_source: dict[str, set[str]] = {}
+            for kind, payload in events:
+                if kind == "package":
+                    source = str(payload.get("source"))
+                    names_by_source.setdefault(source, set()).add(
+                        str(payload.get("name")))
+            final = {url: next(iter(names_by_source[url])) for url in urls}
+            self.assertEqual(
+                len(set(final.values())), len(urls),
+                "each untitled page must get its own folder name")
+            self.assertIn("first", final[urls[0]])
+            self.assertIn("second", final[urls[1]])
+            self.assertTrue(final[urls[2]].startswith("127.0.0.1_search_"))
+            self.assertNotEqual(final[urls[2]], final[urls[3]])
+            self.assertTrue(final[urls[4]].startswith("127.0.0.1_host-title_"))
+
     def test_player_script_media_is_scraped_from_a_page(self):
         page = (b'<html><head><title>Player</title>'
                 b'<script>var player={file:"\\/hls\\/master.m3u8",'
