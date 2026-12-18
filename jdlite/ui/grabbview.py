@@ -139,6 +139,10 @@ class GrabTree(QTreeWidget):
                 child.setText(COL_AVAIL, label)
                 child.setForeground(COL_AVAIL, QColor(self.colors[color_key]))
                 child.setText(COL_COMMENT, link.comment)
+                folder = package.effective_folder(link)
+                child.setText(COL_FOLDER, folder)
+                if folder:
+                    child.setToolTip(COL_FOLDER, folder)
                 child.setToolTip(COL_FILE, link.url)
                 child.setData(COL_FILE, Qt.ItemDataRole.UserRole, link.uid)
                 child.setData(COL_FILE, URL_ROLE, link.url)
@@ -179,6 +183,17 @@ class GrabTree(QTreeWidget):
                 keys.append(key)
         return keys
 
+    def selected_top_package_keys(self) -> list[str]:
+        """Keys of package rows selected directly, not as a link's parent."""
+        keys: list[str] = []
+        for item in self.selectedItems():
+            if item.parent() is not None:
+                continue
+            key = item.data(COL_FILE, KEY_ROLE)
+            if isinstance(key, str) and key not in keys:
+                keys.append(key)
+        return keys
+
     def _show_menu(self, position) -> None:
         item = self.itemAt(position)
         if item is not None and not item.isSelected():
@@ -202,17 +217,20 @@ class GrabTree(QTreeWidget):
                                    "Merge selected packages")
             merge.triggered.connect(
                 lambda: self.contextAction.emit("merge_packages", list(keys)))
-        package_selected = any(selected.parent() is None for selected in self.selectedItems())
-        if keys and package_selected:
+        top_keys = self.selected_top_package_keys()
+        if keys or uids:
             if menu.actions():
                 menu.addSeparator()
-            folder = menu.addAction(icon("folder", self.colors["text"], 32),
-                                    "Set download folder…")
+            folder_menu = menu.addMenu(
+                icon("folder", self.colors["text"], 32), "Download folder")
+            folder = folder_menu.addAction("Set download folder…")
             folder.triggered.connect(
-                lambda: self.contextAction.emit("set_folder", list(keys)))
-            clear = menu.addAction("Clear download folder")
+                lambda: self.contextAction.emit(
+                    "set_folder", [list(top_keys), sorted(uids)]))
+            clear = folder_menu.addAction("Clear download folder")
             clear.triggered.connect(
-                lambda: self.contextAction.emit("clear_folder", list(keys)))
+                lambda: self.contextAction.emit(
+                    "clear_folder", [list(top_keys), sorted(uids)]))
         if uids:
             if menu.actions():
                 menu.addSeparator()
@@ -233,8 +251,8 @@ class LinkGrabberPanel(QWidget):
     renameLinkRequested = pyqtSignal(str)
     qualityRequested = pyqtSignal(str)
     mergeRequested = pyqtSignal(list)
-    folderRequested = pyqtSignal(list)
-    folderClearRequested = pyqtSignal(list)
+    folderRequested = pyqtSignal(list, list)
+    folderClearRequested = pyqtSignal(list, list)
     viewsChanged = pyqtSignal(list)
     viewChanged = pyqtSignal(str)
     filtersRequested = pyqtSignal()
@@ -551,10 +569,13 @@ class LinkGrabberPanel(QWidget):
             self.qualityRequested.emit(str(values[0]))
         elif action == "merge_packages":
             self.mergeRequested.emit([str(value) for value in values])
-        elif action == "set_folder":
-            self.folderRequested.emit([str(value) for value in values])
-        elif action == "clear_folder":
-            self.folderClearRequested.emit([str(value) for value in values])
+        elif action in ("set_folder", "clear_folder"):
+            keys = [str(value) for value in values[0]]
+            uids = [str(value) for value in values[1]]
+            if action == "set_folder":
+                self.folderRequested.emit(keys, uids)
+            else:
+                self.folderClearRequested.emit(keys, uids)
         elif action == "remove":
             self.removeRequested.emit({str(value) for value in values})
 

@@ -21,7 +21,7 @@ os.environ.setdefault("XDG_DATA_HOME", str(_TMP / "data"))
 
 from PyQt6.QtGui import QAction  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QDialog  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QDialog, QMenu  # noqa: E402
 
 from jdlite.accounts import AccountStore  # noqa: E402
 from jdlite.clipboardsource import ClipboardSource  # noqa: E402
@@ -189,6 +189,58 @@ class GrabberFeaturesTest(unittest.TestCase):
                 self.assertEqual(package.folder, "")
             finally:
                 grabber.stop()
+
+    def test_selection_folder_handles_packages_and_individual_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "grabber.json"
+            grabber = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            try:
+                a = GrabLink(url="https://example.com/a.bin", name="a.bin")
+                b = GrabLink(url="https://example.com/b.bin", name="b.bin")
+                c = GrabLink(url="https://example.com/c.bin", name="c.bin")
+                first = GrabPackage(key="first", name="First", links=[a, b])
+                second = GrabPackage(
+                    key="second", name="Second", folder="/old", links=[c])
+                grabber.packages = [first, second]
+                grabber._by_key = {"first": first, "second": second}
+                custom = str(Path(tmp) / "custom")
+
+                self.assertEqual(
+                    grabber.set_selection_folder([], [a.uid, c.uid], custom), 2)
+                self.assertEqual(a.folder, custom)
+                self.assertEqual(b.folder, "")
+                self.assertEqual(c.folder, custom)
+                self.assertEqual(first.folder, "")
+                self.assertEqual(second.folder, "/old")
+
+                self.assertEqual(
+                    grabber.set_selection_folder(["second"], [c.uid], "/whole"), 1)
+                self.assertEqual(second.folder, "/whole")
+                self.assertEqual(c.folder, "")
+                self.assertEqual(
+                    grabber.set_selection_folder(["first"], [a.uid, b.uid], ""), 1)
+                self.assertEqual(first.folder, "")
+                self.assertEqual(a.folder, "")
+                self.assertEqual(grabber.set_selection_folder([], [c.uid], ""), 0)
+                self.assertEqual(grabber.set_selection_folder([], [a.uid], custom), 1)
+                grabber.save()
+            finally:
+                grabber.stop()
+
+            restored = LinkGrabber(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                store_path=store,
+            )
+            try:
+                self.assertEqual(restored.find_link(a.uid)[1].folder, custom)
+                self.assertEqual(restored.find_link(b.uid)[1].folder, "")
+            finally:
+                restored.stop()
 
 
 class GrabberPersistenceTest(unittest.TestCase):
@@ -493,6 +545,75 @@ class LinkGrabberViewTest(unittest.TestCase):
             self.assertFalse(row.isHidden())
             self.assertFalse(children["a.pdf"].isHidden())
             self.assertFalse(children["b.txt"].isHidden())
+        finally:
+            panel.deleteLater()
+
+    def test_context_menu_has_folder_submenu_for_link_and_package_selections(self):
+        colors = apply_theme(self.app, "dark")
+        panel = LinkGrabberPanel(colors)
+        try:
+            a = GrabLink(url="https://example.com/a.pdf", name="a.pdf")
+            b = GrabLink(url="https://example.com/b.txt", name="b.txt")
+            c = GrabLink(url="https://example.com/c.zip", name="c.zip")
+            first = GrabPackage(key="first", name="First", links=[a, b])
+            second = GrabPackage(key="second", name="Second", links=[c])
+            panel.rebuild([first, second])
+            tree = panel.tree
+            seen = []
+            panel.folderRequested.connect(
+                lambda keys, uids: seen.append(("set", keys, uids)))
+            panel.folderClearRequested.connect(
+                lambda keys, uids: seen.append(("clear", keys, uids)))
+
+            def open_and_trigger(item, action_text):
+                captured = {}
+
+                def choose(menu, *_args, **_kwargs):
+                    captured["menu"] = menu
+
+                with mock.patch.object(QMenu, "exec", choose):
+                    tree._show_menu(tree.visualItemRect(item).center())
+                menu = captured["menu"]
+                submenus = [action.menu() for action in menu.actions()
+                            if action.menu() is not None]
+                self.assertEqual(len(submenus), 1)
+                labels = {action.text(): action
+                          for action in submenus[0].actions()}
+                self.assertIn("Set download folder…", labels)
+                self.assertIn("Clear download folder", labels)
+                labels[action_text].trigger()
+
+            a_item = tree._items[a.uid]
+            c_item = tree._items[c.uid]
+            pkg_first = tree._package_items["first"]
+            pkg_second = tree._package_items["second"]
+
+            # Right-clicking an unselected link selects it and offers the submenu.
+            tree.clearSelection()
+            open_and_trigger(a_item, "Set download folder…")
+            self.assertEqual(seen[-1], ("set", [], [a.uid]))
+
+            tree.clearSelection()
+            c_item.setSelected(True)
+            open_and_trigger(c_item, "Clear download folder")
+            self.assertEqual(seen[-1], ("clear", [], [c.uid]))
+
+            # Multiple link rows in different packages stay a link selection.
+            tree.clearSelection()
+            a_item.setSelected(True)
+            c_item.setSelected(True)
+            open_and_trigger(a_item, "Set download folder…")
+            self.assertEqual(seen[-1], ("set", [], sorted([a.uid, c.uid])))
+
+            # Multiple package rows apply to every package and its links.
+            tree.clearSelection()
+            pkg_first.setSelected(True)
+            pkg_second.setSelected(True)
+            open_and_trigger(pkg_first, "Clear download folder")
+            action, keys, uids = seen[-1]
+            self.assertEqual(action, "clear")
+            self.assertEqual(sorted(keys), ["first", "second"])
+            self.assertEqual(uids, sorted([a.uid, b.uid, c.uid]))
         finally:
             panel.deleteLater()
 
@@ -1732,6 +1853,63 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                 finally:
                     source.stop()
 
+    def test_window_sets_folder_for_multi_selected_links_and_moves_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom = Path(tmp) / "custom"
+            custom.mkdir()
+            with self._window(tmp) as (window, manager, grabber):
+                first = GrabLink(url="https://example.com/a.bin", name="a.bin")
+                second = GrabLink(url="https://example.com/b.bin", name="b.bin")
+                third = GrabLink(url="https://example.com/c.bin", name="c.bin")
+                package = GrabPackage(key="pkg", name="Pkg", links=[first, second])
+                other = GrabPackage(key="other", name="Other", links=[third])
+                grabber.packages = [package, other]
+                grabber._by_key = {"pkg": package, "other": other}
+                panel = window.grabber_page
+                panel.rebuild(grabber.packages)
+                tree = panel.tree
+                tree.clearSelection()
+                tree._items[first.uid].setSelected(True)
+                tree._items[third.uid].setSelected(True)
+                triggered = []
+
+                def choose(menu, *_args, **_kwargs):
+                    for action in menu.actions():
+                        submenu = action.menu()
+                        if submenu is None:
+                            continue
+                        entry = next(entry for entry in submenu.actions()
+                                     if entry.text() == "Set download folder…")
+                        triggered.append(True)
+                        entry.trigger()
+                        return
+
+                with mock.patch.object(QMenu, "exec", choose), \
+                        mock.patch(
+                            "jdlite.ui.mainwindow.QFileDialog.getExistingDirectory",
+                            return_value=str(custom)) as picker:
+                    tree._show_menu(
+                        tree.visualItemRect(tree._items[first.uid]).center())
+                    self.app.processEvents()
+                self.assertEqual(triggered, [True])
+                picker.assert_called_once()
+                self.assertEqual(first.folder, str(custom))
+                self.assertEqual(second.folder, "")
+                self.assertEqual(third.folder, str(custom))
+                pkg_item = tree._package_items["pkg"]
+                folders = {pkg_item.child(index).text(0): pkg_item.child(index).text(6)
+                           for index in range(pkg_item.childCount())}
+                self.assertEqual(folders, {"a.bin": str(custom), "b.bin": ""})
+
+                # The same package splits by link folder in one move.
+                window._move_grabbed({first.uid, second.uid, third.uid})
+                paths = {link.name: Path(link.path)
+                         for _pkg, link in manager.iter_links()}
+                self.assertEqual(paths["a.bin"], custom / "a.bin")
+                self.assertEqual(paths["b.bin"], Path(tmp) / "Pkg" / "b.bin")
+                self.assertEqual(paths["c.bin"], custom / "c.bin")
+                self.assertEqual(grabber.packages, [])
+
     def test_clear_grabber_allows_same_clipboard_link_again(self):
         payload = b"reenter payload"
         with tempfile.TemporaryDirectory() as tmp, LocalServer(payload) as server:
@@ -1788,6 +1966,20 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                     self.assertEqual(grabber.link_count(), 1)
                 finally:
                     source.stop()
+
+    def test_folder_picker_starts_at_inherited_package_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, _manager, grabber):
+                link = GrabLink(url="https://example.com/a.bin", name="a.bin")
+                package = GrabPackage(
+                    key="pkg", name="Pkg", folder="/inherited", links=[link])
+                grabber.packages = [package]
+                grabber._by_key = {"pkg": package}
+                with mock.patch(
+                        "jdlite.ui.mainwindow.QFileDialog.getExistingDirectory",
+                        return_value="") as picker:
+                    window._set_grab_folder([], [link.uid])
+                self.assertEqual(picker.call_args.args[-1], "/inherited")
 
     def test_merge_default_folders_different_names_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -18,7 +18,7 @@ from .destinations import (effective_folder as effective_destination,
                            normalise_folder)
 from .extractor import Analyzer, Candidate
 from .models import apply_quality, new_uid
-from .net import format_size, sanitize_filename, ts_source_output_name
+from .net import sanitize_filename, ts_source_output_name
 from .plugins import host_label, package_name_for_url
 from .store import read_json, write_json
 
@@ -79,6 +79,7 @@ class GrabLink:
     availability: str = "unknown"
     comment: str = ""
     referer: str = ""
+    folder: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -97,6 +98,7 @@ class GrabLink:
             "availability": self.availability,
             "comment": self.comment,
             "referer": self.referer,
+            "folder": self.folder,
             "meta": _persisted_meta(self.meta),
         }
 
@@ -123,6 +125,7 @@ class GrabLink:
             availability=_text(data.get("availability")) or "unknown",
             comment=_text(data.get("comment")),
             referer=_text(data.get("referer")),
+            folder=normalise_folder(_text(data.get("folder"))),
             meta=dict(_persisted_meta(meta)),
         )
 
@@ -141,11 +144,9 @@ class GrabPackage:
         sizes = [link.size for link in self.links if link.size]
         return sum(sizes) if sizes else None
 
-    @property
-    def size_label(self) -> str:
-        if not self.links:
-            return ""
-        return format_size(self.total_size) if self.total_size else "?"
+    def effective_folder(self, link: GrabLink) -> str:
+        """Destination for *link*: its own override or the package folder."""
+        return link.folder or self.folder
 
     # --------------------------------------------------------------- serialize
     def to_dict(self) -> dict[str, Any]:
@@ -316,14 +317,35 @@ class LinkGrabber(QObject):
 
     def set_package_folder(self, keys: list[str], folder: str) -> int:
         """Set (or clear) the download folder for the selected packages."""
-        wanted = set(keys)
+        return self.set_selection_folder(keys, set(), folder)
+
+    def set_selection_folder(self, keys: list[str], uids: set[str] | list[str],
+                             folder: str) -> int:
+        """Set (or clear) the download folder for selected packages and links.
+
+        A selected package row applies to the whole package and clears any
+        per-link folder overrides inside it.  A selected link row changes only
+        that link, so mixed selections keep their own destinations.
+        """
+        wanted_keys = set(keys or ())
+        wanted_uids = set(uids or ())
         changed = 0
         value = normalise_folder(folder)
         for package in self.packages:
-            if package.key not in wanted or package.folder == value:
+            if package.key in wanted_keys:
+                package_changed = package.folder != value
+                package.folder = value
+                for link in package.links:
+                    if link.folder:
+                        link.folder = ""
+                        package_changed = True
+                if package_changed:
+                    changed += 1
                 continue
-            package.folder = value
-            changed += 1
+            for link in package.links:
+                if link.uid in wanted_uids and link.folder != value:
+                    link.folder = value
+                    changed += 1
         if changed:
             self.changed.emit()
         return changed

@@ -773,20 +773,24 @@ class MainWindow(QMainWindow):
         added_total = 0
         new_uids: list[str] = []
         for package, links in self.grabber.packages_for(uids):
-            items = [{
-                "url": link.url,
-                "name": link.name,
-                "size": link.size,
-                "host": link.host,
-                "engine": link.engine,
-                "comment": link.comment,
-                "referer": link.referer,
-                "meta": link.meta,
-            } for link in links]
-            _package, added, added_uids = self.manager.add_from_grab(
-                package.name, items, folder=package.folder, comment=package.comment)
-            added_total += added
-            new_uids.extend(added_uids)
+            groups: dict[str, list] = {}
+            for link in links:
+                groups.setdefault(package.effective_folder(link), []).append(link)
+            for folder, group in groups.items():
+                items = [{
+                    "url": link.url,
+                    "name": link.name,
+                    "size": link.size,
+                    "host": link.host,
+                    "engine": link.engine,
+                    "comment": link.comment,
+                    "referer": link.referer,
+                    "meta": link.meta,
+                } for link in group]
+                _package, added, added_uids = self.manager.add_from_grab(
+                    package.name, items, folder=folder, comment=package.comment)
+                added_total += added
+                new_uids.extend(added_uids)
         self.grabber.remove_links(uids)
         self.grabber_page.rebuild(self.grabber.packages)
         if focus:
@@ -866,19 +870,34 @@ class MainWindow(QMainWindow):
         elif self.grabber.last_merge_error:
             QMessageBox.warning(self, "Merge packages", self.grabber.last_merge_error)
 
-    def _set_grab_folder(self, keys: list[str]) -> None:
+    def _set_grab_folder(self, keys: list[str],
+                         uids: list[str] | None = None) -> None:
+        uids = list(uids or [])
         current = ""
         for package in self.grabber.packages:
-            if package.key in keys and package.folder:
+            if package.key not in keys:
+                continue
+            if package.folder:
                 current = package.folder
                 break
+            current = next((link.folder for link in package.links if link.folder), "")
+            if current:
+                break
+        if not current:
+            for uid in uids:
+                found = self.grabber.find_link(uid)
+                if found is not None:
+                    current = found[0].effective_folder(found[1])
+                    if current:
+                        break
         path = QFileDialog.getExistingDirectory(
-            self, "Package download folder", current or self.settings.download_dir)
+            self, "Download folder", current or self.settings.download_dir)
         if path:
-            self.grabber.set_package_folder(keys, path)
+            self.grabber.set_selection_folder(keys, uids, path)
 
-    def _clear_grab_folder(self, keys: list[str]) -> None:
-        self.grabber.set_package_folder(keys, "")
+    def _clear_grab_folder(self, keys: list[str],
+                           uids: list[str] | None = None) -> None:
+        self.grabber.set_selection_folder(keys, list(uids or []), "")
 
     def _save_grab_views(self, views: list) -> None:
         self.settings.grabber_views = [dict(view) for view in views
