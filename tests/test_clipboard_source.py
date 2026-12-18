@@ -337,6 +337,55 @@ class ClipboardSourceTest(unittest.TestCase):
         qt_reader.assert_called_once()
         self.assertFalse(source.bridge_available)
 
+    def test_rearm_allows_one_repeat_after_a_copy_signal(self):
+        bridge = FakeBridge()
+        source = ClipboardSource(
+            enabled=True, bridge_factory=lambda: bridge, rediscover_ticks=1)
+        received = []
+        source.textAvailable.connect(received.append)
+        text = "https://example.com/same.zip"
+
+        source.poll()
+        bridge.finish(text)
+        self.assertEqual(received, [text])
+
+        source.rearm()
+        # Polling an untouched clipboard must not re-add the same links.
+        source.poll()
+        bridge.finish(text)
+        self.assertEqual(received, [text])
+
+        # A new copy of the same text fires Klipper's change signal.
+        bridge.changed.emit()
+        source.poll()
+        bridge.finish(text)
+        self.assertEqual(received, [text, text])
+
+        # The repeat allowance is used once.
+        source.poll()
+        bridge.finish(text)
+        self.assertEqual(received, [text, text])
+
+    def test_rearm_qt_fallback_allows_one_repeat_copy(self):
+        current = {"text": "https://example.com/same-qt.zip"}
+        source = ClipboardSource(
+            enabled=True, qt_reader=lambda: current["text"],
+            window_active=lambda: True, bridge_factory=lambda: None,
+            rediscover_ticks=1)
+        received = []
+        source.textAvailable.connect(received.append)
+        text = current["text"]
+
+        source.qt_changed()
+        source.qt_changed()
+        self.assertEqual(received, [text])
+
+        source.rearm()
+        # Qt repeats dataChanged when the same contents are copied again.
+        source.qt_changed()
+        source.qt_changed()
+        self.assertEqual(received, [text, text])
+
     def test_app_copied_text_is_not_announced(self):
         bridge = FakeBridge()
         source = ClipboardSource(

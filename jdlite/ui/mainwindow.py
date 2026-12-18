@@ -800,6 +800,8 @@ class MainWindow(QMainWindow):
         if not uids:
             return
         self.grabber.remove_links(uids)
+        # Re-copying a manually removed link must add it again.
+        self._clipboard_source.rearm()
         self.grabber_page.rebuild(self.grabber.packages)
         self._refresh_tabs()
 
@@ -897,6 +899,9 @@ class MainWindow(QMainWindow):
 
     def _clear_grabber(self) -> None:
         self.grabber.clear()
+        # Copying the same links again after a manual clear must fill the
+        # LinkGrabber; polling the untouched clipboard must stay quiet.
+        self._clipboard_source.rearm()
         self.grabber_page.rebuild([])
         self._refresh_tabs()
 

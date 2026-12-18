@@ -927,6 +927,7 @@ class ManagerFeatureTest(unittest.TestCase):
                     manager.shutdown()
 
 
+
 class WindowFeatureIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1728,6 +1729,63 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                         self.assertIn(mock.call([newer], focus=False),
                                       analyze.call_args_list)
                         self.assertEqual(emitted, [text, newer])
+                finally:
+                    source.stop()
+
+    def test_clear_grabber_allows_same_clipboard_link_again(self):
+        payload = b"reenter payload"
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(payload) as server:
+            with self._window(tmp) as (window, _manager, grabber):
+                bridge = FakeBridge()
+                source = ClipboardSource(
+                    enabled=True, bridge_factory=lambda: bridge,
+                    rediscover_ticks=1)
+                source.textAvailable.connect(window._on_clipboard_text)
+                window._clipboard_source = source
+                window._clipboard_ready = True
+                url = server.url("/reenter.bin")
+                try:
+                    source.poll()
+                    bridge.changed.emit()
+                    bridge.finish(url)
+                    self._wait_for_grabber_url(grabber, url)
+                    self.assertEqual(grabber.link_count(), 1)
+
+                    window._clear_grabber()
+                    self.assertEqual(grabber.link_count(), 0)
+                    self.assertEqual(window.tabs.tabText(1), "LinkGrabber")
+
+                    # Polling the untouched clipboard must not re-add the links.
+                    source.poll()
+                    bridge.finish(url)
+                    QTest.qWait(100)
+                    self.app.processEvents()
+                    self.assertEqual(grabber.link_count(), 0)
+                    self.assertFalse(grabber.busy)
+
+                    # Re-copying the same link after the clear enters again.
+                    bridge.changed.emit()
+                    source.poll()
+                    bridge.finish(url)
+                    self._wait_for_grabber_url(grabber, url)
+                    self.assertEqual(grabber.link_count(), 1)
+                    self.assertEqual(window.tabs.tabText(1), "LinkGrabber (1)")
+
+                    # Manual row removal also allows a later same-link copy.
+                    uid = next(link.uid for package in grabber.packages
+                               for link in package.links)
+                    window._remove_grabbed({uid})
+                    self.assertEqual(grabber.link_count(), 0)
+                    source.poll()
+                    bridge.finish(url)
+                    QTest.qWait(100)
+                    self.app.processEvents()
+                    self.assertEqual(grabber.link_count(), 0)
+                    bridge.changed.emit()
+                    source.poll()
+                    bridge.finish(url)
+                    self._wait_for_grabber_url(grabber, url)
+                    self.assertEqual(grabber.link_count(), 1)
                 finally:
                     source.stop()
 

@@ -218,6 +218,7 @@ class ClipboardSource(QObject):
         self._needs_baseline = False
         self._last_text: str | None = None
         self._force_emit = False
+        self._repeat_allowed = False
         self._stopped = False
         self.last_error = ""
 
@@ -242,6 +243,19 @@ class ClipboardSource(QObject):
             return
         self._last_text = text
         self._needs_baseline = False
+        self._force_emit = False
+        self._repeat_allowed = False
+
+    def rearm(self) -> None:
+        """Allow one later copy event to announce text already seen.
+
+        A manual LinkGrabber clear calls this so copying the same links again
+        can fill the list.  Polling the untouched clipboard stays quiet: the
+        clipboard must report a copy before the repeat is emitted.
+        """
+        if self._stopped:
+            return
+        self._repeat_allowed = True
         self._force_emit = False
 
     def poll(self) -> None:
@@ -290,6 +304,7 @@ class ClipboardSource(QObject):
         # An explicit read is the newest text the source has seen; the next
         # unchanged poll must not re-announce it.
         self._last_text = text
+        self._repeat_allowed = False
         callback(text)
 
     def qt_changed(self) -> None:
@@ -301,11 +316,13 @@ class ClipboardSource(QObject):
         self._needs_baseline = False
         self._force_emit = False
         text = self._read_qt()
-        if text == self._last_text:
+        if text == self._last_text and not self._repeat_allowed:
             # Qt also signals when the same contents are set again.  Paste or
             # Analyze already consumed this text; announcing it again would
-            # turn that explicit action into a second automatic grab.
+            # turn that explicit action into a second automatic grab.  After a
+            # manual clear, one repeat copy is allowed instead.
             return
+        self._repeat_allowed = False
         # Record even an empty read: clearing the clipboard makes a later
         # copy of the same text new again (the Klipper path does the same).
         self._last_text = text
@@ -316,6 +333,7 @@ class ClipboardSource(QObject):
     def stop(self) -> None:
         self._stopped = True
         self._poll_pending = False
+        self._repeat_allowed = False
         if self._bridge is not None:
             self._bridge.close()
             self._bridge = None
@@ -368,10 +386,13 @@ class ClipboardSource(QObject):
         # clipboardHistoryUpdated also fires when the same contents are set
         # again, so a signal alone does not prove the text changed.  An
         # explicit Paste or Analyze already consumed this text; announcing it
-        # again would turn that action into a second grab.
+        # again would turn that action into a second grab.  After a manual
+        # clear, one forced copy of the same text is announced instead.
+        force_emit = self._force_emit
         self._force_emit = False
-        if text == self._last_text:
+        if text == self._last_text and not (force_emit and self._repeat_allowed):
             return
+        self._repeat_allowed = False
         self._last_text = text
         if self._enabled:
             self.textAvailable.emit(text)
@@ -393,6 +414,7 @@ class ClipboardSource(QObject):
                 self._last_text = text
                 self._needs_baseline = False
                 self._force_emit = False
+                self._repeat_allowed = False
             callback(text)
             return
         value = text or ""
@@ -404,6 +426,7 @@ class ClipboardSource(QObject):
             self._force_emit = False
             self._needs_baseline = False
             self._last_text = value
+            self._repeat_allowed = False
             callback("")
             if self._enabled and value:
                 self.textAvailable.emit(value)
@@ -414,6 +437,10 @@ class ClipboardSource(QObject):
         self._needs_baseline = False
         self._force_emit = False
         self._last_text = value
+        if allow_qt:
+            # A startup read (allow_qt=False) may finish after a manual clear
+            # armed a repeat; it must not consume that allowance.
+            self._repeat_allowed = False
         callback(value)
 
     def _lose_bridge(self, error: str) -> None:
