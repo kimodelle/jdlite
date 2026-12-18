@@ -40,27 +40,32 @@ not application features for this Linux-only project and are not compared.
 | JDownloader feature area | Status | JDLite behavior and limits |
 |---|---|---|
 | Link collection / LinkGrabber | Implemented | Paste, drag & drop, command-line URLs and plain-text containers feed the LinkGrabber. Pages list media and archive links and packages; sizes and availability appear when link checking is enabled. |
-| LinkCrawler rules | Partial | Ordered URL regex rules rewrite matching links with capture groups and add request headers; the first enabled match wins. Headers reach page checks, yt-dlp metadata and HTTP downloads, and are dropped on cross-origin HTTP redirects. No DEEPDECRYPT or JavaScript rule actions. |
+| LinkCrawler rules | Partial | The LinkCrawler rules dialog stores website scraping configurations: ordered URL regex rules with a per-row Configure… settings button, an enabled toggle and JSON import/export. Rules rewrite matching links with capture groups and add request headers; the first enabled match wins. Imported rules append after existing rules, and invalid entries are skipped; exports are atomic, owner-only files that include header values in plain text. Headers reach page checks, yt-dlp metadata and HTTP downloads, and are dropped on cross-origin HTTP redirects. No DEEPDECRYPT or JavaScript rule actions. |
 | Packagizer | Partial | Ordered URL and file-name regex rules run when links move to Downloads: rename, package name, folder, comment and stop. Local rules only; not the full JDownloader condition set. |
 | LinkGrabber filters and views | Partial | Permanent text or regex hide filters with **Show filtered**; saved text or regex views show or hide matches. A local subset of JDownloader's filter fields. |
 | Automatic LinkGrabber move | Partial | Automatic move after a grab, optionally restricted to a case-insensitive extension allowlist; permanent filters still apply and non-matching links stay in the LinkGrabber. This fixed rule is not JDownloader's auto-confirm condition set. |
-| Package merge, folder and rename | Partial | Merge selected packages when their effective folders agree; conflicts are refused. Set a per-package download folder; rename a queued file before data is written. Merge and rename have those limits. |
-| Download list | Implemented | Packages and links tree with per-row progress, speed, ETA, status, sortable columns and context actions. |
+| Package merge, folder and rename | Partial | Merge selected packages when their effective folders agree; conflicts are refused. Right-click any package or link for the **Download folder** submenu (**Set download folder…** / **Clear download folder**); multi-selected packages apply to whole packages, and multi-selected links apply to those links only. Clearing a link folder returns the link to its package folder. Rename a queued file before data is written. Merge and rename have those limits. |
+| Download list | Implemented | Packages and links tree with per-row progress, speed, ETA, status, sortable columns and context actions. Successful downloads remove their temp files, including `.part`, `.part.json`, `.part.json.tmp`, `.ytdl`, `.temp` and yt-dlp format streams. A failed download keeps its resumable temp files and stays in the list; remove it manually, or press **Clean errors** next to **Clean finished**, to remove all failed links, their temp files and orphaned temp sidecars (`.part`, `.part.json`, `.part.json.tmp`, `.ytdl`, `.temp`, `.part-FragN`) left in the configured download folder, remembered previous download folders or absolute package folders. JDLite records up to 32 download roots in `downloads.json`, so old download folders stay in scope after a folder change or restart. The sweep keeps final files (including finished payload paths recorded after their rows are removed or the app restarts) and files owned by remaining links. A saved payload also stays recorded when its folder is no longer the one recorded when the payload finished, such as an unmounted drive whose mount-point folder still exists. The sweep does not follow symlinks or leave the recorded roots. **Clean finished** removes completed rows only. **Remove and delete files** also deletes the finished payload. If that drive is unmounted, JDLite saves the pending delete in `downloads.json` and removes the payload when the same drive folder returns; a different folder at the same path is not touched. A pending delete without a saved folder id is cancelled and its path stays protected. An older saved pending-delete format is never run; its paths stay protected. |
 | Download list and LinkGrabber persistence | Implemented | Packages, links, states and partial progress persist in `downloads.json`; grabbed links persist in `grabber.json`; both restore on launch. |
 | Queueing and download control | Implemented | Pending links are scheduled by priority then age; simultaneous download limit, per-host limit, force start, start, pause and stop. |
 | Multi-connection / chunked downloads | Implemented | Split one HTTP file into up to 16 parallel range connections when the server advertises byte ranges; otherwise download it as one stream. A shared token bucket limits HTTP bandwidth. |
-| Resume | Implemented | HTTP range downloads keep a `.part` plus `.part.json` segment map; per-segment SHA-256 verified on resume; damaged or truncated data is fetched again; survives restart and crash. Servers without byte ranges restart from zero. |
+| Resume | Implemented | HTTP range downloads keep a `.part` plus `.part.json` segment map; per-segment SHA-256 verified on resume; damaged or truncated data is fetched again; survives restart and crash. Temp files live beside the final file inside the download folder (or the package's custom folder); changing the download folder moves pending downloads and their partial data to the new folder. Servers without byte ranges restart from zero. |
 | Global speed limit | Partial | HTTP downloads share a live KiB/s token bucket. yt-dlp jobs get the rate only at start as `--limit-rate`; a change does not affect a running job, and concurrent yt-dlp jobs are not one global cap. |
 | Scheduler | Partial | Timed start, stop, pause, speed-limit on/off, clipboard on/off and quit at a set time, on daily, weekday or weekend schedules. This action set only. |
 | Auto-extract / Extract now | Partial | RAR3/RAR5, 7z, ZIPX, ZIP, tar, gz, bz2 and xz; external `unrar`, `7zip`, `unzip` and `tar` first, libarchive fallback; optional subfolder, ordered passwords, delete-after-extract. **Extract now** on finished or imported archives and multi-selections. Solid RAR and split volumes need an external tool; not JDownloader's full archive format set. |
-| Clipboard monitor | Partial | KDE Klipper D-Bus bridge reads asynchronously and recovers when Klipper starts late or restarts; it works while JDLite is unfocused on KDE Wayland. Other desktops use a focus-bound Qt signal. Explicit **Paste** and **Analyze clipboard** work everywhere; hidden startup never reads Qt without a bridge. |
+| Clipboard monitor | Partial | KDE Klipper D-Bus bridge reads asynchronously and recovers when Klipper starts late or restarts; it works while JDLite is unfocused on KDE Wayland. Other desktops use a focus-bound Qt signal. Explicit **Paste** and **Analyze clipboard** work everywhere; hidden startup never reads Qt without a bridge. After **Clear LinkGrabber**, copying the same links again grabs them again; an untouched clipboard is not re-read as new. |
 | Plain container import | Implemented | Import `.txt`, `.html`, `.htm`, `.m3u`, `.m3u8`, `.url`, `.webloc`, `.pls` and `.json` files. |
-| yt-dlp / site-video support | Implemented | Uses the installed yt-dlp release's extractor set to recognise and download media sites and playlists. Matching roots and container links go straight to yt-dlp; crawled page links get a cached metadata check and otherwise fall back to the page crawler; an opt-in cached probe covers pages no extractor owns. Video defaults to MP4; MKV retry; ffmpeg merges separate streams. DRM is out of scope. This is not a hoster-plugin system. |
+| yt-dlp / site-video support | Implemented | Uses the installed yt-dlp release's extractor set to recognise and download media sites and playlists. Matching roots and container links go straight to yt-dlp; crawled page links get a cached metadata check and otherwise fall back to the page crawler; an opt-in cached probe covers pages no extractor owns. Video defaults to MP4; MKV retry; ffmpeg merges separate streams. DRM is out of scope. File-host pages are handled separately by the hoster plugins (takefile, ex-load). |
 | Media quality picker | Partial | **Quality…** on LinkGrabber links and queued downloads: choose the video stream, audio stream and output container before download. Only yt-dlp links that expose separate formats; quality cannot change after download data starts. |
 | Account / hoster credentials | Partial | Store host, username, password, enabled and premium flags and a comment; keyring through `secret-tool`, obfuscated otherwise; HTTP Basic auth headers. No hoster-specific login, cookie refresh or premium API; the premium flag is stored and shown but no hoster plugin consumes it. |
-| Hoster / decrypt plugins | Not implemented | No plugin loader, hoster modules or decrypters; MEGA/1fichier/Rapidgator-style links get no special handling. Direct links, pages and Basic-auth hosts still work. |
-| Captcha hand-off | Partial | Recognises Cloudflare managed-challenge/Turnstile, reCAPTCHA, hCaptcha and generic forms; pauses the link, opens the oldest challenge and resumes after pasted or Netscape cookies are imported. Manual only: no OCR, recogniser farm or bundled solver; a site can reject the session. |
-| Proxy | Implemented | One HTTP/HTTPS proxy URL with optional user and password; used by the HTTP engine and passed to yt-dlp as `--proxy`. |
+| Hoster / decrypt plugins | Partial | Built-in XFileSharingPro plugins for takefile.link (with its subdomains), filecheck.link and ex-load.com copy JDownloader's free-download page flow: link check, free form, countdown, ex-load plaintext captcha, password-protected files, a second download1 pass, and direct-URL extraction. No generic plugin loader or decrypters; MEGA/1fichier/Rapidgator and premium hoster logins get no special handling. |
+| Captcha hand-off | Partial | Recognises Cloudflare managed-challenge/Turnstile, reCAPTCHA, hCaptcha and generic forms; pauses the link, opens the oldest challenge and resumes after pasted or Netscape cookies are imported. Also asks for a file password in the same dock. Manual only: no OCR, recogniser farm or bundled solver; a site can reject the session. |
+| Proxy | Implemented | One HTTP/HTTPS proxy URL with optional user and password; used by the HTTP engine and passed to yt-dlp as `--proxy`. One static proxy only; no pool or rotation. |
+| Multiple IP addresses | Not implemented | No pool of outbound IP addresses. The objective is several outbound addresses (proxy URLs or local source addresses) assigned by website, with IP rotation from the per-website request rules. |
+| IPv6 toggle | Not implemented | No setting enables or disables IPv6. Connections use the system resolver's default address family. The objective is an application toggle that turns IPv6 off or on for link checks, page scraping, downloads and yt-dlp. |
+| Browser fingerprints | Partial | One application-wide User-Agent setting is sent by HTTP checks, HTTP downloads and yt-dlp; LinkCrawler rules can add request headers. No named browser profiles, per-website fingerprint sets or rotation. |
+| Per-website rate limiting | Not implemented | No request-rate limit per website. Existing limits are the shared bandwidth cap and per-host download slots. The objective is a per-website minimum gap between requests and/or request cap per time window. |
+| Per-website request rules | Not implemented | No rules keyed by website for an IP pool, fingerprint set, rate limit or rotation. The objective is a rule per website that sets IP rotation and fingerprint rotation independently to a timer, once per new link, or twice per new link. See the section below. |
 | UI themes | Implemented | Auto follows the desktop palette; dark and light are built in; change live in Settings or override with `--theme`. |
 | Reconnect script hook | Implemented | Runs a user reconnect script after a configured number of consecutive errors, in a background thread with a 60 s timeout, and logs the result. The hook only; JDLite does not control the router itself. |
 | Click'n'Load local endpoint | Not implemented | No local HTTP server or Click'n'Load endpoint. Add links by paste, drag & drop, command line or container file. |
@@ -75,6 +80,34 @@ not application features for this Linux-only project and are not compared.
 | Tray / notifications | Implemented | Tray icon with show, start, pause, clipboard toggle, settings and quit, plus notifications. |
 | Statistics | Implemented | Session totals, per-host traffic and a live speed graph. |
 | Single instance | Implemented | `QLocalServer` single instance; `jdlite URL…` forwards links to the running window. |
+
+### Per-website request rules (objective)
+
+This section records intended behavior. It does not change the status in the
+table above. Today JDLite has one static proxy, one application-wide
+User-Agent and one global bandwidth cap.
+
+A website rule applies only to requests for that website. It selects:
+
+- **Outbound IP pool** — outbound addresses used for the website, as proxy
+  URLs or local source addresses.
+- **Browser fingerprint set** — named browser profiles made of request headers,
+  such as `User-Agent`, `Accept`, `Accept-Language` and client hints.
+- **Request rate limit** — the minimum gap between requests and/or the maximum
+  number of requests per time window for the website.
+- **Rotation mode** for IP addresses and for browser fingerprints. Each has its
+  own mode:
+
+| Rotation mode | When the active entry changes |
+|---|---|
+| On a timer | After the configured interval, for example every 30 seconds or 10 minutes. |
+| Once per new link | Once for each new link for that website. |
+| Twice per new link | Twice while handling each new link for that website. |
+
+Changing the IP pool, fingerprint set, rate limit or rotation choice for one
+website does not change another website's rule. The existing global settings
+remain separate: the single proxy, the global User-Agent, the bandwidth cap
+and the per-host download slot limit.
 
 ### Media link handling
 
@@ -106,7 +139,53 @@ the session. A failed probe is remembered for 60 s only for the same
 referer/cookie context; it is retried when newly learned scraping context could
 unblock it. It never probes every link on a page.
 
-### Captcha hand-off
+### Hoster plugins: takefile and ex-load
+
+These two file hosts use the same XFileSharingPro page flow as JDownloader's
+`TakefileLink` and `ExLoadCom` plugins. JDLite recognises `takefile.link`
+(including every `*.takefile.link` subdomain), `filecheck.link` and
+`ex-load.com` page URLs: `/<12-char id>[/name]`, `/d/<id>`, `/e/<id>`,
+`/embed-<id>.html`, and ex-load's old `/dl?op=download1&id=<id>` link. Embed
+and short forms open the page JDownloader's `getContentURL()` uses
+(`/d/<id>` for `/e/`, `/<id>` for `embed-…html`).
+
+Grabbing one does a single page GET, as the LinkGrabber check does: it reads
+the file name and size (`fname`, `dfilename`, `File Size`, `filesize` fields and
+the download heading), marks **File Not Found**/deleted/expired pages offline
+and a `class="price"` file **premium only**, and adds the link as a normal
+HTTP job. No countdown runs at grab time.
+
+Download start runs the free flow in the engine, where the host plugin runs in
+JDownloader: submit the `op=download1` form (drop `method_premium`, always add
+`method_free`), then find the `op=download2`/`F1` confirm form, fill ex-load's
+plaintext captcha by sorting its positioned letters exactly as the plugin does,
+wait the parsed countdown, and submit. A short page's JavaScript or meta-refresh
+redirect is followed for two hops. The direct URL is read from the final
+non-HTML redirect, or from an XFS `/files`/`/d`/`/dl` path in an anchor or a
+`location.href` assignment; an unrelated `.rar` link, an image `src` or a
+favicon is never taken as the download. The page URL is kept as Referer and the
+session cookies the page set are used for the direct request. The plugin uses
+one connection, and one free download per host runs at a time, matching
+JDownloader's XFS limits. A Pause or Stop interrupts the countdown at once.
+
+A password input (`password`, `pass` or `passwd`) on the free form marks the
+file as **password protected** at grab time. The form is not submitted until
+the password arrives from the hand-off dock; the flow then starts again with
+the password filled in. A page that still shows the password form, or says
+"wrong password", fails with a clear **wrong password** error instead of
+repeating the rejected value or dead-ending. When step one answers with the
+`op=download1` form again (JDownloader's `download1max`), JDLite waits that
+page's countdown and submits step one once more before the download2 loop.
+
+When the page needs an image, reCAPTCHA or hCaptcha that is not in its markup,
+the link enters the normal **Captcha and password hand-off** queue instead of
+guessing.
+Premium accounts are not logged in: only the anonymous free flow is copied. A
+countdown longer than 300 s is refused with a message. A resumed partial
+download is matched by the file page URL, so a newly generated direct URL does
+not discard verified range data.
+
+### Captcha and password hand-off
 
 A challenge is recognised while probing (an
 HTML response with status 403, 429 or 503, or an HTML 200 interstitial)
@@ -121,7 +200,8 @@ becomes **Captcha required**, is not retried, stays pending (so the queue never
 reports that everything finished) and is not touched by Pause/Stop/Start. The
 oldest challenge opens in the default browser once automatically when it is
 added while downloads are running; additional challenges wait in the
-**Captcha hand-off** dock. While the queue is running, resolving, skipping or
+**Captcha and password hand-off** dock. While the queue is running, resolving,
+skipping or
 removing the head opens the next one. A restored or paused queue does not open
 a browser on its own; press **Open in browser** to start a hand-off.
 
@@ -134,6 +214,13 @@ its HTTP or yt-dlp retry, and kept in memory only: they are never written to
 reject an imported session: a new challenge returns the link to the queue,
 while a plain rejection becomes an ordinary **Error** (and is not retried
 forever).
+
+A password-protected file uses the same dock. Its row says that a file
+password is required, and the cookie box is replaced by a masked password
+field and **Send password**. The password stays in memory for that link, is
+used only by its hoster resolver, and is never written to `downloads.json`. A
+wrong password marks the link **Error** with a wrong-password message; Start
+asks for the password again. A password entry does not open a browser.
 
 Referer and cookies learned while scraping are passed into the actual HTTP or
 yt-dlp job with their domain, path and Secure attributes intact (cookies are
@@ -310,11 +397,15 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
    cached probe per grab.
 3. Select what you want and press **Move to Downloads** (nothing selected moves
    everything currently visible; the active view and permanent filters decide,
-   and **Show filtered** includes filtered links in a manual move). Before
+   and **Show filtered** includes filtered links in a manual move).    Before
    moving, right-click a package to merge selected packages when their effective
-   folders agree (including the default package-name folder), or to set its
-   download folder, and right-click a link (or press `F2`)
+   folders agree (including the default package-name folder). Right-click any
+   package or link and open the **Download folder** submenu to set or clear its
+   folder; multi-selected packages apply to whole packages, and multi-selected
+   links apply to those links only; clearing a link folder returns it to the
+   package folder. Right-click a link (or press `F2`)
    to rename the file; renaming refuses while `.part`/`.part.json`/`.ytdl`
+
    artifacts or completed yt-dlp format streams exist. The completed-stream
    predicate covers `f<digits>(-<digits>)*` (including `f137-0`) and
    `f(hls|dash|http|https|m3u8|mp4|webm)-<resolution|WxH|audio|video>` names
@@ -323,11 +414,18 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
    **Tools → Packagizer rules…** adds ordered URL/file-name
    rules that run when links move to Downloads and can rename, set the package,
    folder or comment, and stop after a match.
-   **Rules…** in the LinkGrabber (or **Tools → LinkCrawler rules…**) adds
-   ordered URL regex rules that rewrite a matching link and/or attach custom
-   request headers; the first matching enabled rule wins. Rules apply to links
-   you add and to links found by page crawls, and their headers travel with the
-   page check, yt-dlp metadata and the download. Header values are stored in
+   **Rules…** in the LinkGrabber (or **Tools → LinkCrawler rules…**) opens
+   the website scraping rule list. Each row is one website configuration: an
+   enabled toggle, a name, a URL regex pattern, an optional replacement URL and
+   optional request headers, with a **Configure…** button on the row to edit
+   its settings. **Add website…** creates a rule, **Remove** and **Move up** /
+   **Move down** change the list, and the first matching enabled rule wins.
+   **Import…** appends rules from a JSON file exported by JDLite (or a plain
+   JSON list of rules); invalid entries are skipped and reported, and the list
+   stays capped at 100 rules.    **Export…** saves all rules as a JSON file with owner-only permissions;
+   header values are in plain text. Rules apply to links you add and to
+   links found by page crawls, and their headers travel with the page check,
+   yt-dlp metadata and the download. Header values are stored in
    `settings.json` and saved link metadata in `downloads.json` in plain text.
    JDLite's HTTP client drops those headers on a redirect to another origin;
    yt-dlp handles its own redirects, so that protection does not cover yt-dlp
@@ -336,7 +434,7 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
    hidden rows temporarily, while the Views menu saves and restores display
    filters.
 4. If a server answers with a captcha or browser check, the link pauses as
-   **Captcha required** and joins the **Captcha hand-off** dock. The oldest
+   **Captcha required** and joins the **Captcha and password hand-off** dock. The oldest
    challenge opens in your browser (other queued challenges wait). Solve it,
    then paste the site's cookies (`session=…; …`) or load a Netscape
    `cookies.txt` into the dock and press **Import & resume**. A wrong paste is
@@ -351,6 +449,24 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
    downloaded again instead of being finalised. A pause or stop that arrives
    after the bytes are complete settles the link as Finished with its single
    output; it is never re-queued into another copy.
+   Temp files live beside the final file, inside the download folder (or the
+   package's custom folder). A successful download deletes its temp files,
+   including a leftover `.part.json.tmp` from an interrupted resume-map write.
+   A failed download keeps its resumable temp files and stays in the list;
+   **Clean finished** leaves failed links alone, **Clean errors** next to it
+   removes all failed links, their temp files and orphaned temp sidecar files
+   in the download folders, and manual removal also deletes them. The sweep
+   checks only known temp suffixes, stays inside the current, remembered and
+   absolute package folders, and keeps final files and files owned by
+   remaining links. Changing **Settings → Download folder**
+   records the old folder so temp files left there are still swept.
+   moves unfinished downloads that follow it to the new folder with their
+   `.part` data; a link in an absolute custom package folder stays there, and
+   the next download uses the newly chosen folder right away. Removing a link
+   from the download list deletes its unfinished temp files automatically,
+   including yt-dlp format streams waiting for a merge; **Remove and delete
+   files** also deletes the finished payload. If that drive is unmounted, the
+   delete stays pending and runs when the same drive folder returns.
 
 Shortcuts: `Ctrl+N` add, `Ctrl+R` start, `Ctrl+P` pause, `Ctrl+T` stop,
 `Delete` remove, `Ctrl+A` select all, `Ctrl+L` log, `Ctrl+Q` quit.
@@ -377,10 +493,12 @@ LinkGrabber's view controls.
 | `~/.config/jdlite/schedule.json` | scheduler tasks |
 | `~/.config/jdlite/ui.json` | window layout |
 | `~/.cache/jdlite/logs/jdlite.log` | rotating log file |
-| `~/Downloads/<package>/<file>.part` | in-progress data + `.part.json` resume map |
+| `<destination>/<file>.part` | in-progress data + `.part.json` resume map; `.part.json.tmp` is the temporary atomic-write file and is removed when the job ends; lives in the download folder, package subfolder or custom package folder beside the final file |
 
-`grabber.json` holds the waiting LinkGrabber packages and links. **Clear
-LinkGrabber** removes them from that file as well. Session
+`grabber.json` holds the waiting LinkGrabber packages and links, including
+custom package and link folders. **Clear LinkGrabber** removes them from that
+file as well. After a clear or manual row removal, copy the links again to add
+them back; an untouched clipboard is ignored. Session
 cookies stay in memory, as they do for the download queue, and are never
 written to this file. A normal save keeps the previous file as
 `grabber.json.bak`, but an empty present file never replaces a non-empty backup.
@@ -417,11 +535,26 @@ jdlite/
 
 The HTTP engine probes with `Range: bytes=0-0`, splits the file into byte
 ranges, writes each block at its absolute offset, and stores a small JSON map
-of completed ranges plus a SHA-256 of the bytes each finished range claims. A
-pause, crash or kill leaves `.part` + `.part.json` (the map is rewritten every
-two seconds while data flows); the next start validates size and ETag (or
-Last-Modified), reads the completed prefixes once and continues only when they
-match their digests.
+of completed ranges plus a SHA-256 of the bytes each finished range claims. A pause, crash or kill leaves `.part` + `.part.json` beside the destination
+(the map is rewritten every two seconds while data flows); there is no separate
+temp directory. The next start validates size and ETag (or Last-Modified), reads
+the completed prefixes once and continues only when they match their digests.
+Changing the download folder moves queued, paused and failed links that follow
+it, including their partial files, to the new folder; a link whose job is active
+keeps its open partial file and moves when the job ends, an absolute custom
+package folder stays fixed, and finished files are never moved. On success, the
+engine removes the `.part`, `.part.json` and `.part.json.tmp` sidecars, and the
+manager sweeps any leftover temp sidecars for the planned and final names
+before marking the link finished. A failed job keeps its partial data and stays
+in the list: **Clean finished** skips failed links, **Clean errors** removes all
+failed links and their temp files, and also sweeps orphaned temp sidecars
+inside the current and remembered download roots while preserving final files
+and files owned by remaining links. Manual removal also deletes them and
+their temp files. Removing a link
+from the download list deletes its unfinished temp sidecars and unmerged yt-dlp
+format streams; only **Remove and delete files** deletes the finished payload.
+A delete that cannot reach an unmounted drive is saved and runs when the same
+drive folder returns.
 Otherwise the part and map are discarded and the file is downloaded again.
 Maps written by older JDLite versions carry no digests and are discarded once.
 At the end, an existing destination is reused only when its bytes match the
@@ -446,7 +579,7 @@ PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 55 extract
 TMP=$(mktemp -d)
 XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" \
 XDG_DATA_HOME="$TMP/data" PYTHONPATH=. \
-    python3 -m unittest discover -s tests -t tests                 # 451 tests
+    python3 -m unittest discover -s tests -t tests                 # 536 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 PYTHONPATH=. python3 tests/ui_desktop.py tray                 # real tray host
 JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \
@@ -466,7 +599,10 @@ xvfb-run -a env -u DBUS_SESSION_BUS_ADDRESS QT_QPA_PLATFORM=xcb \
 
 The suite covers the HTTP engine (multi-connection, redirects, pause/resume,
 resume integrity for truncated/zero-filled/healthy parts, 404s, servers without
-range support, empty files, and invalid URL or proxy values), the analyser
+range support, empty files, and invalid URL or proxy values), the takefile and
+ex-load hoster flow (local XFileSharingPro fixture: free form, countdown,
+plaintext captcha, redirect and anchor direct URLs, offline pages, one
+connection, and the captcha hand-off), the analyser
 (page crawling, player-config and nested embedded-iframe scraping, containers,
 unreachable hosts, and a nameless `ts` video source taking its package folder's
 filename), the full yt-dlp
@@ -513,10 +649,13 @@ message split across two reads and an oversized message). LinkCrawler-rule tests
 validation and first-match ordering (including overlapping rules, emitted media
 candidates, host/name refresh and page links rewritten before the media
 filter), malformed regex/absolute-replacement handling, header parsing and
-injection refusal, the editor, 100-rule cap, LinkGrabber button, the real
-MainWindow menu action and dialog save path, and header-gated HTTP runs for a
-rewritten direct link, a page-crawled link and a cross-origin redirect through
-the analyzer, queue and download engine. Captcha tests cover challenge-page and
+injection refusal, JSON import/export round trips, owner-only atomic export
+writes, length-limit enforcement, invalid and over-limit import handling, the
+per-row Configure buttons, enabled toggles, the editor,
+100-rule cap, LinkGrabber button, the real MainWindow menu action and dialog
+save path, and header-gated HTTP runs for a rewritten direct link, a
+page-crawled link and a cross-origin redirect through the analyzer, queue and
+download engine. Captcha tests cover challenge-page and
 yt-dlp-error recognition (including negative articles and a plain 403), cookie
 header/Netscape parsing and host scoping, the HTTP and yt-dlp hand-off (including a header-only cloud challenge, 200/206
 mid-download HTML challenges in both the segmented and single-stream paths, and
