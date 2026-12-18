@@ -101,6 +101,7 @@ class HttpJob(JobBase):
         self.dest = Path(options.dest)
         self.part = self.dest.with_name(self.dest.name + ".part")
         self.meta_path = self.dest.with_name(self.dest.name + ".part.json")
+        self.meta_tmp = self.meta_path.with_name(self.meta_path.name + ".tmp")
 
         self._size: int | None = None
         self._etag = ""
@@ -123,6 +124,9 @@ class HttpJob(JobBase):
     # ------------------------------------------------------------------ public
     def run(self) -> Result:
         self.dest.parent.mkdir(parents=True, exist_ok=True)
+        # A previous interrupted or full-disk metadata write can leave this
+        # temp file behind; it is never valid resume data.
+        self._unlink_quietly(self.meta_tmp)
         try:
             # A takefile/ex-load page must become a direct URL first, exactly
             # where JDownloader's host plugin would run: at download start.
@@ -164,6 +168,7 @@ class HttpJob(JobBase):
             self._save_meta()
             raise JobError(str(exc) or exc.__class__.__name__) from exc
 
+    # ------------------------------------------------------------------ hoster
     def _resolve_hoster(self) -> None:
         original_url = self.url
         hoster = hoster_named(self.options.hoster) if self.options.hoster else None
@@ -369,11 +374,7 @@ class HttpJob(JobBase):
     def _restore(self, planned: list[Segment], info: ProbeInfo) -> list[Segment]:
         meta = self._load_meta()
         if not meta:
-            if self.part.exists():
-                try:
-                    self.part.unlink()
-                except OSError:
-                    pass
+            self._unlink_quietly(self.part, self.meta_tmp)
             return planned
         if meta.get("version") != 2:
             # Older maps have no digests, so their prefixes cannot be trusted.
@@ -462,11 +463,7 @@ class HttpJob(JobBase):
         return segments
 
     def _reset(self, planned: list[Segment]) -> list[Segment]:
-        for path in (self.part, self.meta_path):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        self._unlink_quietly(self.part, self.meta_path, self.meta_tmp)
         with self._lock:
             self._done = 0
         return planned
@@ -734,8 +731,7 @@ class HttpJob(JobBase):
                 if same:
                     # Same name, same bytes: keep one copy instead of a duplicate.
                     log.info("%s is already complete", self.dest.name)
-                    self.part.unlink(missing_ok=True)
-                    self.meta_path.unlink(missing_ok=True)
+                    self._unlink_quietly(self.part, self.meta_path, self.meta_tmp)
                     result = Result(path=str(self.dest), size=actual)
                     self.completed = result
                     return result
@@ -749,18 +745,22 @@ class HttpJob(JobBase):
             # pause may arrive while finalisation is unwinding.
             result = Result(path=str(self.dest), size=actual)
             self.completed = result
-            self.meta_path.unlink(missing_ok=True)
+            self._unlink_quietly(self.meta_path, self.meta_tmp)
             self._emit("meta", size=actual, name=self.dest.name)
             return result
         finally:
             self.finalising = False
 
-    def _cleanup_partials(self) -> None:
-        for path in (self.part, self.meta_path):
+    @staticmethod
+    def _unlink_quietly(*paths: Path) -> None:
+        for path in paths:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def _cleanup_partials(self) -> None:
+        self._unlink_quietly(self.part, self.meta_path, self.meta_tmp)
 
     # ------------------------------------------------------------------ meta file
     def _load_meta(self) -> dict[str, Any] | None:
@@ -791,13 +791,13 @@ class HttpJob(JobBase):
             "segments": segments,
         }
         with self._meta_lock:
+            tmp = self.meta_tmp
             try:
-                tmp = self.meta_path.with_name(self.meta_path.name + ".tmp")
                 with open(tmp, "w", encoding="utf-8") as handle:
                     json.dump(data, handle)
                 os.replace(tmp, self.meta_path)
             except OSError:
-                pass
+                self._unlink_quietly(tmp)
 
     # ------------------------------------------------------------------ progress
     def _maybe_emit_progress(self, size: int) -> None:

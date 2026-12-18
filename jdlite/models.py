@@ -111,9 +111,6 @@ class Link:
     def is_pending(self) -> bool:
         return self.state in State.PENDING
 
-    def is_active(self) -> bool:
-        return self.state == State.ACTIVE
-
     @property
     def extraction_failed(self) -> bool:
         """The download finished but its archive could not be extracted."""

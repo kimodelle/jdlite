@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import fields
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QEvent, QSize, Qt, QTimer, QUrl
+from PyQt6.QtCore import QByteArray, QEvent, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QDesktopServices,
@@ -45,7 +46,8 @@ from ..engine_ytdlp import find_ytdlp
 from ..extractor import extract_urls_from_text
 from ..folderwatch import FolderWatch, FolderWatchQueue
 from ..icons import app_icon, clear_cache, icon
-from ..manager import DownloadManager
+from ..manager import (DownloadManager, OrphanSweepPlan,
+                       plan_orphan_temp_sweep)
 from ..grabber import LinkGrabber
 from ..net import format_size, format_speed
 from ..scheduler import Scheduler
@@ -93,6 +95,9 @@ def _ask_name(parent: QWidget, title: str, label: str, text: str) -> str | None:
 
 
 class MainWindow(QMainWindow):
+    #: Background orphan sweep finished: (request, plan) on the UI thread.
+    cleanErrorsPlanned = pyqtSignal(object, object)
+
     def __init__(self, settings: Settings, accounts: AccountStore, stats: StatsTracker,
                  manager: DownloadManager, grabber: LinkGrabber, scheduler: Scheduler,
                  colors: dict[str, str], parent: QWidget | None = None) -> None:
@@ -117,6 +122,7 @@ class MainWindow(QMainWindow):
         )
         self._tray_note_shown = False
         self._captcha_pinned = False
+        self._clean_thread: threading.Thread | None = None
         self._action_icons: dict[str, str] = {}
         self._tray: Tray | None = None
         self._folder_watch_queue = FolderWatchQueue(
@@ -190,6 +196,8 @@ class MainWindow(QMainWindow):
         self._make_action("scheduler", "Scheduler", "schedule", self._open_scheduler)
         self._make_action("stats", "Statistics", "graph", self._open_stats)
         self._make_action("clean", "Clean finished", "clean", self._clean_finished)
+        self._make_action("clean_errors", "Clean errors", "clean", self._clean_errors,
+                          tip="Remove failed downloads and orphaned temp files")
         self._make_action("captchas", "Hand-off", "captcha",
                           self._toggle_captcha_dock,
                           tip="Captcha hand-off queue")
@@ -231,6 +239,7 @@ class MainWindow(QMainWindow):
         remove_files.triggered.connect(lambda: self._remove_selected(delete_files=True))
         downloads.addAction(remove_files)
         downloads.addAction(self._actions["clean"])
+        downloads.addAction(self._actions["clean_errors"])
         downloads.addSeparator()
         select_all = QAction("Select all", self)
         select_all.setShortcut(QKeySequence("Ctrl+Shift+A"))
@@ -282,12 +291,13 @@ class MainWindow(QMainWindow):
         for key in ("add", "start", "pause", "stop"):
             toolbar.addAction(self._actions[key])
         toolbar.addSeparator()
-        for key in ("remove", "clean"):
+        for key in ("remove", "clean", "clean_errors"):
             toolbar.addAction(self._actions[key])
         toolbar.addSeparator()
         for key in ("settings", "accounts", "scheduler", "stats"):
             toolbar.addAction(self._actions[key])
-        for key in ("settings", "accounts", "scheduler", "stats", "remove", "clean"):
+        for key in ("settings", "accounts", "scheduler", "stats", "remove", "clean",
+                    "clean_errors"):
             button = toolbar.widgetForAction(self._actions[key])
             if isinstance(button, QToolButton):
                 button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -346,6 +356,11 @@ class MainWindow(QMainWindow):
         clean.setProperty("flat", True)
         clean.clicked.connect(self._clean_finished)
         top.addWidget(clean)
+        clean_errors = QPushButton("Clean errors")
+        clean_errors.setProperty("flat", True)
+        clean_errors.setToolTip("Remove failed downloads and orphaned temp files")
+        clean_errors.clicked.connect(self._clean_errors)
+        top.addWidget(clean_errors)
         layout.addLayout(top)
 
         self.tree = DownloadTree(self.manager, self._colors)
@@ -461,6 +476,7 @@ class MainWindow(QMainWindow):
         self.manager.challengeAdded.connect(self._on_challenge_added)
         self.manager.challengesChanged.connect(self._refresh_captchas)
         self.manager.challengeOpened.connect(self._on_challenge_opened)
+        self.cleanErrorsPlanned.connect(self._apply_clean_errors)
         self.captcha_dock.installEventFilter(self)
         # Only the window hands challenge URLs to the desktop; a headless
         # engine or test manager never launches a browser on its own.
@@ -600,9 +616,48 @@ class MainWindow(QMainWindow):
 
     def _clean_finished(self) -> None:
         removed = self.manager.remove_finished()
-        settings_note = f"Cleaned up {removed} finished/errored link(s)"
+        settings_note = f"Cleaned up {removed} finished link(s)"
         self._log("info", settings_note)
         self.statusBar().showMessage(settings_note, 4000)
+
+    def _clean_errors(self) -> None:
+        # Busy until the result slot runs, not only while the thread is alive:
+        # a finished worker may still wait in the Qt event queue.
+        if self._clean_thread is not None:
+            self.statusBar().showMessage("Clean errors is already running", 3000)
+            return
+        request = self.manager.prepare_clean_errors()
+        if not request.roots:
+            self._apply_clean_errors(request, OrphanSweepPlan())
+            return
+        # Walking old download roots can be slow; plan the sweep off the UI
+        # thread, then delete the planned files here with fresh protection.
+        def work() -> None:
+            try:
+                sweep = plan_orphan_temp_sweep(request.roots, request.protected)
+            except Exception:
+                log.exception("orphan sweep planning failed")
+                sweep = OrphanSweepPlan()
+            try:
+                self.cleanErrorsPlanned.emit(request, sweep)
+            except RuntimeError:
+                pass  # the window closed while the sweep was running
+        thread = threading.Thread(target=work, name="clean-errors-sweep",
+                                  daemon=True)
+        self._clean_thread = thread
+        thread.start()
+
+    def _apply_clean_errors(self, request, sweep) -> None:
+        self._clean_thread = None
+        report = self.manager.apply_clean_errors(request, sweep)
+        note = (f"Cleaned up {report.failed_links} error download(s) and "
+                f"{report.orphan_files} orphaned temp file(s)")
+        self._log("info", note)
+        for leftover in report.remaining:
+            self._log("warning", f"Could not remove stale temp file: {leftover}")
+        if report.remaining:
+            note += f"; {len(report.remaining)} stale file(s) remain"
+        self.statusBar().showMessage(note, 4000)
 
     def _select_all(self) -> None:
         self.tree.select_all_links()

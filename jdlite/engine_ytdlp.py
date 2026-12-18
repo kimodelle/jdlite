@@ -20,6 +20,7 @@ from .captcha import classify_error
 from .engines import (JobBase, JobCancelled, JobChallenge, JobError, JobOptions,
                       JobStopped, Result)
 from .net import STREAM_EXTENSIONS, same_content, unique_media_path
+from .ytdlp_artifacts import partial_artifacts
 
 log = logging.getLogger(__name__)
 
@@ -652,16 +653,14 @@ class YtdlpJob(JobBase):
             pass
 
     def _cleanup_partials(self) -> None:
-        paths = [self.dest, Path(str(self.dest) + ".part"),
-                 Path(str(self.dest) + ".ytdl")]
-        if not self.dest.suffix:
-            # With the %(ext)s template yt-dlp leaves e.g. "watch.webm.part".
-            pattern = glob.escape(self.dest.name)
-            paths += list(self.dest.parent.glob(pattern + ".*.part"))
-            paths += list(self.dest.parent.glob(pattern + ".*.ytdl"))
+        paths = [self.dest]
+        paths += partial_artifacts(str(self.dest), "ytdlp")
         for path in paths:
             try:
-                path.unlink(missing_ok=True)
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
             except OSError:
                 pass
 

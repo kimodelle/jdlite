@@ -21,7 +21,7 @@ os.environ.setdefault("XDG_DATA_HOME", str(_TMP / "data"))
 
 from PyQt6.QtGui import QAction  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QDialog, QMenu  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QPushButton  # noqa: E402
 
 from jdlite.accounts import AccountStore  # noqa: E402
 from jdlite.clipboardsource import ClipboardSource  # noqa: E402
@@ -694,6 +694,36 @@ class ManagerFeatureTest(unittest.TestCase):
             settings, AccountStore(Path(tmp) / "accounts.json"), StatsTracker(),
         )
 
+    @staticmethod
+    def _fake_mount_stat(mount: Path, folder: dict):
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if isinstance(path, (str, bytes, os.PathLike)):
+                try:
+                    name = os.path.abspath(os.fsdecode(os.fspath(path)))
+                except (TypeError, ValueError):
+                    return result
+                if name == str(mount):
+                    info = list(result)
+                    info[1] = folder["ino"]
+                    info[2] = folder["dev"]
+                    return os.stat_result(info[:10])
+            return result
+
+        return fake_stat
+
+    def _wait_until(self, manager: DownloadManager, predicate,
+                    timeout: float = 15.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            manager.tick()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("condition was not met in time")
+
     def test_packagizer_applied_when_moving_to_downloads(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = Settings(download_dir=tmp)
@@ -1048,6 +1078,1195 @@ class ManagerFeatureTest(unittest.TestCase):
                     manager.shutdown()
 
 
+    def test_removing_link_deletes_only_its_partial_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+                    first = manager.add_link(package, url="https://example.com/a.bin",
+                                             name="a.bin")
+                    second = manager.add_link(package, url="https://example.com/b.bin",
+                                              name="b.bin")
+                    first_part = Path(first.path + ".part")
+                    first_meta = Path(first.path + ".part.json")
+                    first_part.parent.mkdir(parents=True, exist_ok=True)
+                    first_part.write_bytes(b"half")
+                    first_meta.write_text("{}", encoding="utf-8")
+                    second_part = Path(second.path + ".part")
+                    second_part.write_bytes(b"other")
+
+                    manager.remove_links([first.uid])
+                    self.assertFalse(first_part.exists())
+                    self.assertFalse(first_meta.exists())
+                    self.assertTrue(second_part.exists(),
+                                    "another download's temp file must stay")
+                    self.assertIsNotNone(manager.lookup(second.uid))
+                    self.assertEqual(second.path, str(Path(tmp) / "Pkg" / "b.bin"))
+                finally:
+                    manager.shutdown()
+
+    def test_remove_from_list_cleans_temp_and_ytdlp_state_not_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pkg")
+                    http_link = manager.add_link(
+                        package, url="https://example.com/final.bin", name="final.bin")
+                    final = Path(http_link.path)
+                    final.parent.mkdir(parents=True, exist_ok=True)
+                    final.write_bytes(b"finished payload")
+                    http_link.state = State.FINISHED
+                    stale_part = Path(http_link.path + ".part")
+                    stale_part.write_bytes(b"stale")
+                    manager.remove_links([http_link.uid])
+                    self.assertTrue(final.exists(),
+                                    "finished payload stays without delete_files")
+                    self.assertFalse(stale_part.exists())
+
+                    yt = manager.add_link(package, url="https://example.com/watch",
+                                          name="movie.mp4", engine="ytdlp")
+                    base = Path(yt.path)
+                    yt_part = base.with_name(base.name + ".part")
+                    yt_state = base.with_name(base.name + ".ytdl")
+                    fragment = base.with_name(base.stem + ".f137.mp4.part")
+                    temp_dir = base.with_name(base.name + ".temp")
+                    completed = base.with_name(base.stem + ".f137.mp4")
+                    for item in (yt_part, yt_state, fragment, completed):
+                        item.write_bytes(b"partial")
+                    temp_dir.mkdir()
+                    yt.state = State.FAILED
+                    manager.remove_links([yt.uid])
+                    self.assertFalse(yt_part.exists())
+                    self.assertFalse(yt_state.exists())
+                    self.assertFalse(fragment.exists())
+                    self.assertFalse(completed.exists(),
+                                     "unmerged yt-dlp format streams are temp data")
+                    self.assertFalse(temp_dir.exists())
+                    self.assertFalse(base.exists())
+                finally:
+                    manager.shutdown()
+
+    def test_clean_errors_removes_failed_links_and_all_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Errors")
+                    failed = manager.add_link(
+                        package, url="https://example.com/failed.bin",
+                        name="failed.bin")
+                    failed.state = State.FAILED
+                    failed.error = "connection failed"
+                    base = Path(failed.path)
+                    base.parent.mkdir(parents=True, exist_ok=True)
+                    temps = [Path(failed.path + suffix) for suffix in
+                             (".part", ".part.json", ".part.json.tmp",
+                              ".ytdl", ".temp")]
+                    for temp in temps[:-1]:
+                        temp.write_bytes(b"temp")
+                    temps[-1].mkdir()
+
+                    media_pkg = manager.add_package("Media")
+                    media = manager.add_link(
+                        media_pkg, url="https://example.com/watch",
+                        name="movie.mp4", engine="ytdlp")
+                    media.state = State.FAILED
+                    media_base = Path(media.path)
+                    media_base.parent.mkdir(parents=True, exist_ok=True)
+                    stream = media_base.with_name(media_base.stem + ".f137.mp4")
+                    stream.write_bytes(b"format stream")
+
+                    paused_pkg = manager.add_package("Paused")
+                    paused = manager.add_link(
+                        paused_pkg, url="https://example.com/keep.bin",
+                        name="keep.bin")
+                    paused.state = State.PAUSED
+                    keep_part = Path(paused.path + ".part")
+                    keep_part.parent.mkdir(parents=True, exist_ok=True)
+                    keep_part.write_bytes(b"keep me")
+
+                    done_pkg = manager.add_package("Done")
+                    done = manager.add_link(
+                        done_pkg, url="https://example.com/done.bin",
+                        name="done.bin")
+                    done_file = Path(done.path)
+                    done_file.parent.mkdir(parents=True, exist_ok=True)
+                    done_file.write_bytes(b"finished payload")
+                    done.state = State.FINISHED
+
+                    self.assertEqual(manager.remove_failed(), 2)
+                    self.assertIsNone(manager.lookup(failed.uid))
+                    self.assertIsNone(manager.lookup(media.uid))
+                    for temp in temps:
+                        self.assertFalse(temp.exists(), temp)
+                    self.assertFalse(stream.exists())
+                    self.assertNotIn("Errors", [p.name for p in manager.packages])
+                    self.assertNotIn("Media", [p.name for p in manager.packages])
+                    self.assertIsNotNone(manager.lookup(paused.uid))
+                    self.assertTrue(keep_part.exists())
+                    self.assertIsNotNone(manager.lookup(done.uid))
+                    self.assertTrue(done_file.exists())
+                    self.assertEqual(manager.remove_failed(), 0)
+                finally:
+                    manager.shutdown()
+
+    def test_clean_errors_removes_orphaned_temp_sidecars_in_download_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            outside = Path(tmp) / "outside"
+            nested = root / "Pkg" / "nested"
+            nested.mkdir(parents=True)
+            custom_root = Path(tmp) / "custom_downloads"
+            custom_root.mkdir()
+            outside.mkdir()
+            orphan_tmp = nested / "old.gguf.part.json.tmp"
+            orphan_part = nested / "old.bin.part"
+            orphan_frag = nested / "old.mp4.part-Frag3"
+            orphan_ytdl = nested / "old.mp4.ytdl"
+            orphan_temp_dir = nested / "old.mp4.temp"
+            for path in (orphan_tmp, orphan_part, orphan_frag, orphan_ytdl):
+                path.write_bytes(b"temp")
+            orphan_temp_dir.mkdir()
+            (orphan_temp_dir / "frag.part").write_bytes(b"temp")
+            final_payload = nested / "movie.mp4"
+            final_payload.write_bytes(b"final")
+            unknown_suffix = nested / "notes.tmp"
+            unknown_suffix.write_bytes(b"keep")
+            outside_tmp = outside / "outside.bin.part.json.tmp"
+            outside_tmp.write_bytes(b"")
+            custom_orphan = custom_root / "old.bin.part.json.tmp"
+            custom_orphan.write_bytes(b"")
+            custom_final = custom_root / "keep.bin"
+            custom_final.write_bytes(b"custom final")
+
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(str(root))
+                try:
+                    package = manager.add_package("Live")
+                    active = manager.add_link(
+                        package, url="https://example.com/active.bin",
+                        name="active.bin")
+                    active.state = State.ACTIVE
+                    active_temp = Path(active.path + ".part")
+                    active_temp.parent.mkdir(parents=True, exist_ok=True)
+                    active_temp.write_bytes(b"active partial")
+                    done = manager.add_link(
+                        package, url="https://example.com/done.bin",
+                        name="done.bin")
+                    done_file = Path(done.path)
+                    done_file.write_bytes(b"finished payload")
+                    done.state = State.FINISHED
+                    done_stale = Path(done.path + ".part.json.tmp")
+                    done_stale.write_bytes(b"owned but stale")
+                    failed = manager.add_link(
+                        package, url="https://example.com/failed.bin",
+                        name="failed.bin")
+                    failed.state = State.FAILED
+                    failed_part = Path(failed.path + ".part")
+                    failed_part.write_bytes(b"failed partial")
+                    custom_pkg = manager.add_package("Custom")
+                    custom_pkg.folder = str(custom_root)
+                    custom_link = manager.add_link(
+                        custom_pkg, url="https://example.com/custom.bin",
+                        name="custom.bin")
+                    custom_link.state = State.FAILED
+
+                    report = manager.clean_errors()
+                    self.assertEqual(report.failed_links, 2)
+                    self.assertEqual(report.orphan_files, 6)
+                    self.assertEqual(report.remaining, [])
+                    for orphan in (orphan_tmp, orphan_part, orphan_frag,
+                                   orphan_ytdl, orphan_temp_dir):
+                        self.assertFalse(orphan.exists(), orphan)
+                    self.assertFalse(failed_part.exists())
+                    self.assertIsNone(manager.lookup(failed.uid))
+                    self.assertFalse(custom_orphan.exists())
+                    self.assertTrue(custom_final.exists())
+                    self.assertTrue(final_payload.exists())
+                    self.assertTrue(unknown_suffix.exists())
+                    self.assertTrue(outside_tmp.exists(),
+                                    "temp files outside the download roots must stay")
+                    self.assertTrue(active_temp.exists(),
+                                    "an active link's temp file must stay")
+                    self.assertTrue(done_file.exists())
+                    self.assertTrue(done_stale.exists(),
+                                    "temp files owned by remaining links must stay")
+                    self.assertIsNotNone(manager.lookup(active.uid))
+                    self.assertIsNotNone(manager.lookup(done.uid))
+                    self.assertEqual(manager.remove_failed(), 0)
+                finally:
+                    manager.shutdown()
+
+    def test_clean_errors_sweeps_previous_download_root_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_root = Path(tmp) / "old_downloads"
+            new_root = Path(tmp) / "new_downloads"
+            outside = Path(tmp) / "outside"
+            nested = old_root / "OldPkg" / "nested"
+            nested.mkdir(parents=True)
+            new_root.mkdir()
+            outside.mkdir()
+            store = Path(tmp) / "downloads.json"
+            old_orphan = nested / "old.gguf.part.json.tmp"
+            old_part = nested / "old.bin.part"
+            old_final = nested / "movie.mp4"
+            old_unknown = nested / "notes.tmp"
+            outside_tmp = outside / "outside.bin.part.json.tmp"
+            old_orphan.write_bytes(b"")
+            old_part.write_bytes(b"temp")
+            old_final.write_bytes(b"final payload")
+            old_unknown.write_bytes(b"keep")
+            outside_tmp.write_bytes(b"")
+
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(old_root))
+                try:
+                    package = manager.add_package("OldPkg")
+                    done = manager.add_link(
+                        package, url="https://example.com/done.bin",
+                        name="done.bin")
+                    done_file = Path(done.path)
+                    done_file.parent.mkdir(parents=True, exist_ok=True)
+                    done_file.write_bytes(b"finished payload")
+                    done.state = State.FINISHED
+                    owned_tmp = Path(done.path + ".part.json.tmp")
+                    owned_tmp.write_bytes(b"owned by a remaining link")
+                    manager.settings.download_dir = str(new_root)
+                    manager.sync_download_dir()
+                finally:
+                    manager.shutdown()
+
+                saved = json.loads(store.read_text(encoding="utf-8"))
+                self.assertIn(str(old_root.resolve()), saved["download_roots"])
+                self.assertIn(str(new_root.resolve()), saved["download_roots"])
+
+                restarted = self._manager(str(new_root))
+                try:
+                    late_orphan = nested / "late.mp4.part-Frag2"
+                    late_orphan.write_bytes(b"temp")
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.failed_links, 0)
+                    self.assertEqual(report.orphan_files, 3)
+                    self.assertEqual(report.remaining, [])
+                    for orphan in (old_orphan, old_part, late_orphan):
+                        self.assertFalse(orphan.exists(), orphan)
+                    self.assertTrue(old_final.exists())
+                    self.assertTrue(old_unknown.exists())
+                    self.assertTrue(outside_tmp.exists(),
+                                    "files outside remembered roots must stay")
+                    self.assertTrue(owned_tmp.exists(),
+                                    "temp files owned by remaining links must stay")
+                    self.assertIsNotNone(restarted.lookup(done.uid))
+                finally:
+                    restarted.shutdown()
+
+    def test_clean_errors_does_not_follow_symlinked_previous_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_root = Path(tmp) / "old_downloads"
+            new_root = Path(tmp) / "new_downloads"
+            outside = Path(tmp) / "outside"
+            old_root.mkdir()
+            new_root.mkdir()
+            outside.mkdir()
+            store = Path(tmp) / "downloads.json"
+            outside_part = outside / "unrelated.bin.part"
+            outside_meta = outside / "unrelated.gguf.part.json.tmp"
+            outside_part.write_bytes(b"unrelated temp")
+            outside_meta.write_bytes(b"")
+
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(old_root))
+                try:
+                    manager.settings.download_dir = str(new_root)
+                    manager.sync_download_dir()
+                    old_root.rmdir()
+                    old_root.symlink_to(outside, target_is_directory=True)
+                    report = manager.clean_errors()
+                    self.assertEqual(report.failed_links, 0)
+                    self.assertEqual(report.orphan_files, 0)
+                    self.assertFalse(report.remaining)
+                finally:
+                    manager.shutdown()
+                self.assertTrue(outside_part.exists(),
+                                "a replaced saved root must not follow its symlink")
+                self.assertTrue(outside_meta.exists())
+
+                restarted = self._manager(str(new_root))
+                try:
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.orphan_files, 0)
+                    self.assertEqual(report.remaining, [])
+                    self.assertTrue(outside_part.exists())
+                    self.assertTrue(outside_meta.exists())
+                finally:
+                    restarted.shutdown()
+
+    def test_clean_errors_remembers_saved_scope_after_closed_folder_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_root = Path(tmp) / "old_downloads"
+            new_root = Path(tmp) / "new_downloads"
+            outside = Path(tmp) / "outside"
+            nested = old_root / "Pkg"
+            nested.mkdir(parents=True)
+            new_root.mkdir()
+            outside.mkdir()
+            store = Path(tmp) / "downloads.json"
+            orphan = nested / "old.bin.part"
+            orphan.write_bytes(b"temp")
+            outside_temp = outside / "bad.bin.part"
+            outside_temp.write_bytes(b"temp")
+            relative = os.path.relpath(outside, Path.cwd())
+            store.write_text(json.dumps({
+                "version": 1,
+                "download_dir": str(old_root),
+                "folder_per_package": True,
+                "download_roots": [relative, 5, None, ""],
+                "packages": [],
+            }), encoding="utf-8")
+
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(new_root))
+                try:
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertIn(str(old_root.resolve()), saved["download_roots"])
+                    self.assertIn(str(new_root.resolve()), saved["download_roots"])
+                    self.assertNotIn(relative, saved["download_roots"])
+                    report = manager.clean_errors()
+                    self.assertEqual(report.orphan_files, 1)
+                    self.assertEqual(report.remaining, [])
+                    self.assertFalse(orphan.exists())
+                    self.assertTrue(outside_temp.exists(),
+                                    "malformed or relative history entries must not sweep")
+                finally:
+                    manager.shutdown()
+
+    def test_clean_errors_remembers_removed_custom_package_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            custom = Path(tmp) / "custom"
+            nested = custom / "deep"
+            root.mkdir()
+            nested.mkdir(parents=True)
+            store = Path(tmp) / "downloads.json"
+            orphan = nested / "gone.bin.part"
+            final = nested / "keep.bin"
+            orphan.write_bytes(b"temp")
+            final.write_bytes(b"final payload")
+
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(root))
+                try:
+                    package = manager.add_package("Custom", folder=str(custom))
+                    link = manager.add_link(
+                        package, url="https://example.com/custom.bin",
+                        name="custom.bin")
+                    self.assertIsNotNone(link)
+                    manager.remove_links([link.uid])
+                    self.assertEqual(manager.packages, [])
+                finally:
+                    manager.shutdown()
+
+                restarted = self._manager(str(root))
+                try:
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.failed_links, 0)
+                    self.assertEqual(report.orphan_files, 1)
+                    self.assertEqual(report.remaining, [])
+                    self.assertFalse(orphan.exists())
+                    self.assertTrue(final.exists())
+                finally:
+                    restarted.shutdown()
+
+    def test_clean_errors_preserves_finished_payload_named_like_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            root.mkdir()
+            store = Path(tmp) / "downloads.json"
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(root))
+                package = manager.add_package("Archive")
+                link = manager.add_link(
+                    package, url="https://example.com/archive.part",
+                    name="archive.part")
+                payload = Path(link.path)
+                payload.parent.mkdir(parents=True, exist_ok=True)
+                payload.write_bytes(b"final archive payload")
+                manager._on_done(package, link, str(payload),
+                                 len(b"final archive payload"), {})
+                self.assertEqual(manager.remove_finished(), 1)
+                self.assertIsNone(manager.lookup(link.uid))
+                self.assertTrue(payload.exists())
+                manager.shutdown()
+
+                restarted = self._manager(str(root))
+                try:
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.failed_links, 0)
+                    self.assertEqual(report.orphan_files, 0)
+                    self.assertTrue(payload.exists(),
+                                    "a finished payload named .part must survive")
+                    orphan = root / "old.part.json.tmp"
+                    orphan.write_bytes(b"")
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.orphan_files, 1)
+                    self.assertFalse(orphan.exists())
+                    self.assertTrue(payload.exists())
+                finally:
+                    restarted.shutdown()
+
+    def test_delete_files_for_local_link_keeps_unrelated_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    local = Path(tmp) / "movie.mp4"
+                    local.write_bytes(b"local movie")
+                    sibling_part = Path(str(local) + ".part")
+                    sibling_meta = Path(str(local) + ".part.json.tmp")
+                    sibling_part.write_bytes(b"unrelated partial")
+                    sibling_meta.write_bytes(b"")
+                    package = manager.add_package("Local")
+                    link = manager.add_link(package, url=str(local), engine="file")
+                    self.assertEqual(link.engine, "file")
+                    manager.remove_links([link.uid], delete_files=True)
+                    self.assertFalse(local.exists())
+                    self.assertTrue(sibling_part.exists(),
+                                    "a local-file link must not claim sibling temp names")
+                    self.assertTrue(sibling_meta.exists())
+                finally:
+                    manager.shutdown()
+
+    def test_remove_finished_scans_each_folder_once_per_batch(self):
+        from jdlite import ytdlp_artifacts
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Done")
+                    folder = Path(tmp) / "Done"
+                    folder.mkdir()
+                    uids = []
+                    for index in range(20):
+                        link = manager.add_link(
+                            package, url=f"https://example.com/watch/{index}",
+                            name=f"movie{index}.mp4", engine="ytdlp")
+                        Path(link.path).write_bytes(b"payload")
+                        link.state = State.FINISHED
+                        uids.append(link.uid)
+                    manager._settled.add(uids[0])
+                    with mock.patch.object(
+                            ytdlp_artifacts, "_read_directory",
+                            wraps=ytdlp_artifacts._read_directory) as read:
+                        self.assertEqual(manager.remove_finished(), 20)
+                    # One shared snapshot for protection, plus one folder list
+                    # for each removed link's own cleanup. The old loop listed
+                    # every remaining link's folder on every removal (O(N^2)).
+                    self.assertLessEqual(read.call_count, 22)
+                    self.assertEqual(manager._settled, set())
+                finally:
+                    manager.shutdown()
+
+    def test_clean_errors_prunes_missing_finished_paths_but_keeps_missing_drive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            root.mkdir()
+            store = Path(tmp) / "downloads.json"
+            gone = root / "deleted.bin"
+            gone.write_bytes(b"finished payload")
+            unmounted = Path(tmp) / "unplugged-drive" / "archive.part"
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(root))
+                try:
+                    package = manager.add_package("Archive")
+                    manager.add_link(package, url=str(gone), engine="file")
+                    manager.remove_finished()
+                    gone.unlink()
+                    manager._final_payloads.add(str(unmounted))
+                    manager.prepare_clean_errors()
+                    self.assertNotIn(str(gone), manager._final_payloads)
+                    self.assertIn(str(unmounted), manager._final_payloads,
+                                  "a missing folder may be an unmounted drive")
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertNotIn(str(gone), saved["finished_paths"])
+                    self.assertIn(str(unmounted), saved["finished_paths"])
+                finally:
+                    manager.shutdown()
+
+    def test_clean_errors_keeps_temp_named_payload_when_mountpoint_remains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "drive"
+            mount.mkdir()
+            store = Path(tmp) / "downloads.json"
+            payload = mount / "archive.part"
+            folder = {"dev": 11, "ino": 101}
+            settings = Settings(download_dir=str(mount))
+            settings.folder_per_package = False
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store), \
+                    mock.patch("os.stat",
+                               side_effect=self._fake_mount_stat(mount, folder)):
+                manager = self._manager(str(mount), settings)
+                try:
+                    package = manager.add_package("Archive")
+                    link = manager.add_link(
+                        package, url="https://example.com/archive.part",
+                        name="archive.part")
+                    self.assertEqual(Path(link.path), payload)
+                    payload.write_bytes(b"finished archive")
+                    manager._on_done(package, link, str(payload),
+                                     payload.stat().st_size, {})
+                    self.assertEqual(manager.remove_finished(), 1)
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        saved["finished_folders"][str(payload)], [11, 101])
+
+                    # The drive is unmounted: the file is gone, but the
+                    # mount-point folder still exists on another filesystem.
+                    payload.unlink()
+                    folder.update(dev=22, ino=202)
+                    report = manager.clean_errors()
+                    self.assertEqual(report.orphan_files, 0)
+                    self.assertIn(str(payload), manager._final_payloads)
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertIn(str(payload), saved["finished_paths"])
+                    self.assertEqual(
+                        saved["finished_folders"][str(payload)], [11, 101])
+                finally:
+                    manager.shutdown()
+
+                # A restart while the drive is still away keeps the path.
+                restarted = self._manager(str(mount), settings)
+                try:
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.orphan_files, 0)
+                    self.assertIn(str(payload), restarted._final_payloads)
+                finally:
+                    restarted.shutdown()
+
+                # The drive returns with the payload and an orphan temp file.
+                folder.update(dev=11, ino=101)
+                payload.write_bytes(b"finished archive")
+                orphan = mount / "stale.part"
+                orphan.write_bytes(b"temporary")
+                restarted = self._manager(str(mount), settings)
+                try:
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.orphan_files, 1)
+                    self.assertFalse(orphan.exists())
+                    self.assertTrue(payload.exists(),
+                                    "a finished .part payload must stay protected")
+                    self.assertIn(str(payload), restarted._final_payloads)
+                finally:
+                    restarted.shutdown()
+
+    def test_remove_delete_files_while_unmounted_deletes_when_drive_returns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "drive"
+            mount.mkdir()
+            store = Path(tmp) / "downloads.json"
+            payload = mount / "clip.part"
+            folder = {"dev": 11, "ino": 101}
+            settings = Settings(download_dir=str(mount))
+            settings.folder_per_package = False
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store), \
+                    mock.patch("os.stat",
+                               side_effect=self._fake_mount_stat(mount, folder)):
+                manager = self._manager(str(mount), settings)
+                try:
+                    package = manager.add_package("Archive")
+                    link = manager.add_link(
+                        package, url="https://example.com/clip.part",
+                        name="clip.part")
+                    self.assertEqual(Path(link.path), payload)
+                    payload.write_bytes(b"finished clip")
+                    manager._on_done(package, link, str(payload),
+                                     payload.stat().st_size, {})
+                    guard = manager.add_link(
+                        package, url="https://example.com/guard.part",
+                        name="guard.part")
+                    guard_payload = Path(guard.path)
+                    guard_payload.write_bytes(b"finished guard")
+                    manager._on_done(package, guard, str(guard_payload),
+                                     guard_payload.stat().st_size, {})
+
+                    # Remove and delete while the drive is unmounted. The file
+                    # cannot be deleted now, so the delete stays pending.
+                    payload.unlink()
+                    guard_payload.unlink()
+                    folder.update(dev=22, ino=202)
+                    # A same-name file on the mount-point filesystem is not
+                    # the payload: it must stay while the drive is away.
+                    guard_payload.write_bytes(b"not the payload")
+                    manager.remove_links([link.uid, guard.uid],
+                                         delete_files=True)
+                    self.assertIsNone(manager.lookup(link.uid))
+                    self.assertIsNone(manager.lookup(guard.uid))
+                    self.assertTrue(guard_payload.exists(),
+                                    "the mount-point file must stay")
+                    self.assertIn(str(payload), manager._final_payloads)
+                    self.assertIn(str(guard_payload), manager._final_payloads)
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertIn(str(payload), saved["finished_paths"])
+                    self.assertIn(str(payload), saved["pending_deletions"])
+                    self.assertIn(str(guard_payload),
+                                  saved["pending_deletions"])
+                    self.assertEqual(
+                        saved["finished_folders"][str(payload)], [11, 101])
+                    self.assertEqual(
+                        saved["finished_folders"][str(guard_payload)],
+                        [11, 101])
+
+                    manager.tick()
+                    self.assertTrue(guard_payload.exists())
+                    self.assertIn(str(payload), manager._pending_deletions)
+                    self.assertIn(str(guard_payload),
+                                  manager._pending_deletions)
+                    guard_payload.unlink()
+                finally:
+                    manager.shutdown()
+
+                # The pending delete survives a restart while the drive is away.
+                restarted = self._manager(str(mount), settings)
+                try:
+                    restarted.tick()
+                    self.assertIn(str(payload), restarted._pending_deletions)
+                    self.assertIn(str(guard_payload),
+                                  restarted._pending_deletions)
+
+                    # The drive returns while the app is running, with the
+                    # payloads and an orphan temp file.
+                    folder.update(dev=11, ino=101)
+                    payload.write_bytes(b"finished clip")
+                    guard_payload.write_bytes(b"finished guard")
+                    orphan = mount / "orphan.part"
+                    orphan.write_bytes(b"temporary")
+                    restarted.tick()
+                    self.assertFalse(payload.exists(),
+                                     "the pending delete must run on return")
+                    self.assertFalse(guard_payload.exists())
+                    self.assertNotIn(str(payload),
+                                     restarted._pending_deletions)
+                    self.assertNotIn(str(guard_payload),
+                                     restarted._pending_deletions)
+                    self.assertNotIn(str(payload), restarted._final_payloads)
+                    restarted.save()
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertNotIn(str(payload), saved["pending_deletions"])
+                    self.assertNotIn(str(payload), saved["finished_paths"])
+                    report = restarted.clean_errors()
+                    self.assertEqual(report.orphan_files, 1)
+                    self.assertFalse(orphan.exists())
+                finally:
+                    restarted.shutdown()
+
+    def test_remove_delete_files_retries_when_unlink_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Archive")
+                    link = manager.add_link(
+                        package, url="https://example.com/film.bin",
+                        name="film.bin")
+                    payload = Path(link.path)
+                    payload.parent.mkdir(parents=True, exist_ok=True)
+                    payload.write_bytes(b"finished film")
+                    manager._on_done(package, link, str(payload),
+                                     payload.stat().st_size, {})
+                    real_unlink = Path.unlink
+
+                    def deny(path, *args, **kwargs):
+                        if path == payload:
+                            raise PermissionError("read-only")
+                        return real_unlink(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "unlink", autospec=True,
+                                           side_effect=deny):
+                        manager.remove_links([link.uid], delete_files=True)
+                    self.assertTrue(payload.exists())
+                    self.assertIn(str(payload), manager._pending_deletions)
+                    self.assertIn(str(payload), manager._final_payloads)
+
+                    manager.tick()
+                    self.assertFalse(payload.exists())
+                    self.assertNotIn(str(payload), manager._pending_deletions)
+                    self.assertNotIn(str(payload), manager._final_payloads)
+                finally:
+                    manager.shutdown()
+
+    def test_saved_payload_folder_id_survives_mountpoint_same_name_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "drive"
+            mount.mkdir()
+            store = Path(tmp) / "downloads.json"
+            payload = mount / "clip.bin"
+            folder = {"dev": 11, "ino": 101}
+            settings = Settings(download_dir=str(mount))
+            settings.folder_per_package = False
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store), \
+                    mock.patch("os.stat",
+                               side_effect=self._fake_mount_stat(mount, folder)):
+                manager = self._manager(str(mount), settings)
+                try:
+                    package = manager.add_package("Archive")
+                    link = manager.add_link(
+                        package, url="https://example.com/clip.bin",
+                        name="clip.bin")
+                    self.assertEqual(Path(link.path), payload)
+                    payload.write_bytes(b"finished clip")
+                    manager._on_done(package, link, str(payload),
+                                     payload.stat().st_size, {})
+                    manager.save()
+                finally:
+                    manager.shutdown()
+
+                # The drive is away and a same-name file sits on the mount
+                # point. Loading and pruning must keep the saved folder id.
+                payload.unlink()
+                folder.update(dev=22, ino=202)
+                payload.write_bytes(b"mount-point file")
+                restarted = self._manager(str(mount), settings)
+                try:
+                    restarted.prepare_clean_errors()
+                    self.assertEqual(
+                        restarted._final_payload_folders[str(payload)],
+                        (11, 101))
+                    _package, saved_link = next(restarted.iter_links())
+                    restarted.remove_links([saved_link.uid],
+                                           delete_files=True)
+                    self.assertTrue(payload.exists(),
+                                    "the mount-point file must stay")
+                    self.assertIn(str(payload),
+                                  restarted._pending_deletions)
+                    restarted.tick()
+                    self.assertTrue(payload.exists(),
+                                    "the mount-point file must stay")
+                    self.assertIn(str(payload),
+                                  restarted._pending_deletions)
+                finally:
+                    restarted.shutdown()
+
+    def test_saved_pending_delete_without_folder_id_never_unlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            root.mkdir()
+            payload = root / "clip.bin"
+            payload.write_bytes(b"same-name mount-point file")
+            store = Path(tmp) / "downloads.json"
+            store.write_text(json.dumps({
+                "version": 1,
+                "saved": 0.0,
+                "download_dir": str(root),
+                "folder_per_package": False,
+                "finished_paths": [str(payload)],
+                "finished_folders": {},
+                "pending_deletions": [str(payload)],
+                "download_roots": [str(root)],
+                "packages": [],
+            }), encoding="utf-8")
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(root))
+                try:
+                    self.assertNotIn(str(payload), manager._pending_deletions)
+                    self.assertIn(str(payload), manager._final_payloads)
+                    manager.tick()
+                    manager.save()
+                    self.assertTrue(payload.exists())
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["pending_deletions"], [])
+                    self.assertIn(str(payload), saved["finished_paths"])
+                finally:
+                    manager.shutdown()
+
+    def test_cancelled_no_folder_id_pending_delete_keeps_payload_protected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "drive"
+            mount.mkdir()
+            store = Path(tmp) / "downloads.json"
+            payload = mount / "clip.part"
+            folder = {"dev": 11, "ino": 101}
+            settings = Settings(download_dir=str(mount))
+            settings.folder_per_package = False
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store), \
+                    mock.patch("os.stat",
+                               side_effect=self._fake_mount_stat(mount, folder)):
+                manager = self._manager(str(mount), settings)
+                try:
+                    package = manager.add_package("Archive")
+                    link = manager.add_link(
+                        package, url="https://example.com/clip.part",
+                        name="clip.part")
+                    self.assertEqual(Path(link.path), payload)
+                    payload.write_bytes(b"finished clip")
+                    manager._on_done(package, link, str(payload),
+                                     payload.stat().st_size, {})
+                    manager.save()
+                finally:
+                    manager.shutdown()
+                saved = json.loads(store.read_text(encoding="utf-8"))
+                # Simulate an old save: pending delete without a folder id.
+                saved["finished_folders"].pop(str(payload), None)
+                saved["pending_deletions"] = [str(payload)]
+                store.write_text(json.dumps(saved), encoding="utf-8")
+
+                # The drive is away and the finished link is still listed.
+                payload.unlink()
+                folder.update(dev=22, ino=202)
+                manager = self._manager(str(mount), settings)
+                try:
+                    self.assertEqual(manager._pending_deletions, set())
+                    self.assertIn(str(payload), manager._final_payloads)
+                    # Removing the finished row without deleting files must
+                    # keep the missing payload protected.
+                    manager.remove_finished()
+                    self.assertIn(str(payload), manager._final_payloads)
+                finally:
+                    manager.shutdown()
+
+                # The drive returns. Clean errors must not sweep the .part
+                # payload, and no pending delete can run.
+                folder.update(dev=11, ino=101)
+                payload.write_bytes(b"returned payload")
+                manager = self._manager(str(mount), settings)
+                try:
+                    report = manager.clean_errors()
+                    self.assertEqual(report.orphan_files, 0)
+                    self.assertTrue(payload.exists())
+                    self.assertEqual(manager._pending_deletions, set())
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["pending_deletions"], [])
+                    self.assertIn(str(payload), saved["finished_paths"])
+                finally:
+                    manager.shutdown()
+
+    def test_interim_dict_pending_deletions_are_protected_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            root.mkdir()
+            dated = root / "dated.part"
+            legacy = root / "legacy.part"
+            dated.write_bytes(b"dated payload")
+            legacy.write_bytes(b"legacy payload")
+            store = Path(tmp) / "downloads.json"
+            store.write_text(json.dumps({
+                "version": 1,
+                "saved": 0.0,
+                "download_dir": str(root),
+                "folder_per_package": False,
+                "finished_paths": [],
+                "finished_folders": {},
+                "pending_deletions": {
+                    str(dated): [11, 101],
+                    str(legacy): None,
+                },
+                "download_roots": [str(root)],
+                "packages": [],
+            }), encoding="utf-8")
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=store):
+                manager = self._manager(str(root))
+                try:
+                    self.assertEqual(manager._pending_deletions, set())
+                    self.assertIn(str(dated), manager._final_payloads)
+                    self.assertIn(str(legacy), manager._final_payloads)
+                    manager.tick()
+                    report = manager.clean_errors()
+                    self.assertEqual(report.orphan_files, 0)
+                    self.assertTrue(dated.exists())
+                    self.assertTrue(legacy.exists())
+                    saved = json.loads(store.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["pending_deletions"], [])
+                    self.assertIn(str(dated), saved["finished_paths"])
+                    self.assertIn(str(legacy), saved["finished_paths"])
+                finally:
+                    manager.shutdown()
+
+    def test_remove_delete_files_leaves_directory_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Archive")
+                    link = manager.add_link(
+                        package, url="https://example.com/folder.bin",
+                        name="folder.bin")
+                    payload = Path(link.path)
+                    payload.mkdir(parents=True)
+                    link.state = State.FINISHED
+                    manager._remember_final_payload(link.path)
+                    manager.remove_links([link.uid], delete_files=True)
+                    self.assertTrue(payload.is_dir())
+                    self.assertNotIn(str(payload), manager._pending_deletions)
+                    self.assertIn(str(payload), manager._final_payloads)
+                finally:
+                    manager.shutdown()
+
+    def test_remove_finished_batch_keeps_local_files_named_like_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    folder = Path(tmp) / "Mixed"
+                    folder.mkdir()
+                    package = manager.add_package("Mixed")
+                    media = manager.add_link(
+                        package, url="https://example.com/watch",
+                        name="movie.mp4", engine="ytdlp")
+                    media_path = Path(media.path)
+                    media_path.write_bytes(b"media payload")
+                    media.state = State.FINISHED
+                    stream_named_local = folder / "movie.f137.mp4"
+                    stream_named_local.write_bytes(b"user local stream file")
+                    manager.add_link(package, url=str(stream_named_local),
+                                     engine="file")
+                    report = manager.add_link(
+                        package, url="https://example.com/report.bin",
+                        name="report.bin")
+                    report_path = Path(report.path)
+                    report_path.write_bytes(b"report payload")
+                    report.state = State.FINISHED
+                    part_named_local = folder / "report.bin.part"
+                    part_named_local.write_bytes(b"user local part file")
+                    manager.add_link(package, url=str(part_named_local),
+                                     engine="file")
+
+                    self.assertEqual(manager.remove_finished(), 4)
+                    self.assertTrue(media_path.exists())
+                    self.assertTrue(report_path.exists())
+                    self.assertTrue(stream_named_local.exists(),
+                                    "a batch removal must not delete a co-removed local file")
+                    self.assertTrue(part_named_local.exists(),
+                                    "a batch removal must not delete a co-removed .part file")
+                finally:
+                    manager.shutdown()
+
+    def test_remove_links_batch_protects_pending_result_of_removed_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Pending")
+                    media = manager.add_link(
+                        package, url="https://example.com/watch",
+                        name="movie.mp4", engine="ytdlp")
+                    clip = manager.add_link(
+                        package, url="https://example.com/watch/clip",
+                        name="clip.mp4", engine="ytdlp")
+                    folder = Path(media.path).parent
+                    folder.mkdir(parents=True, exist_ok=True)
+                    stream = folder / "movie.f137.mp4"
+                    stream.write_bytes(b"pending merge stream")
+                    manager._results[clip.uid] = (
+                        str(stream), stream.stat().st_size, {})
+                    manager.remove_links([media.uid, clip.uid])
+                    self.assertTrue(stream.exists(),
+                                    "a pending result of a co-removed link must stay")
+                finally:
+                    manager.shutdown()
+
+    def test_finishing_ytdlp_keeps_other_links_payload_and_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=Path(tmp) / "downloads.json"):
+                manager = self._manager(tmp)
+                try:
+                    package = manager.add_package("Clash")
+                    media = manager.add_link(
+                        package, url="https://example.com/watch",
+                        name="movie.mp4", engine="ytdlp")
+                    other = manager.add_link(
+                        package, url="https://example.com/stream",
+                        name="movie.f137.mp4")
+                    media_path = Path(media.path)
+                    other_path = Path(other.path)
+                    other_temp = Path(other.path + ".part")
+                    media_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.assertEqual(other_path, media_path.with_name("movie.f137.mp4"))
+                    other_path.write_bytes(b"other payload")
+                    other_temp.write_bytes(b"other partial")
+                    stale = Path(media.path + ".part.json.tmp")
+                    stale.write_bytes(b"")
+
+                    manager._on_done(package, media, str(media_path),
+                                     len(b"merged movie"), {})
+
+                    self.assertEqual(media.state, State.FINISHED)
+                    self.assertTrue(other_path.exists(),
+                                    "another link's payload must survive cleanup")
+                    self.assertEqual(other_path.read_bytes(), b"other payload")
+                    self.assertTrue(other_temp.exists(),
+                                    "another link's temp file must survive cleanup")
+                    self.assertFalse(stale.exists())
+                    self.assertIsNotNone(manager.lookup(other.uid))
+
+                    self.assertEqual(manager.remove_finished(), 1)
+                    self.assertIsNone(manager.lookup(media.uid))
+                    self.assertTrue(other_path.exists())
+                    self.assertTrue(other_temp.exists())
+                    self.assertIsNotNone(manager.lookup(other.uid))
+                finally:
+                    manager.shutdown()
+
+    def test_failed_resumable_download_keeps_temp_and_resumes(self):
+        payload = bytes(range(256)) * 4096 + b"resume-after-failure"
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(payload) as server:
+            root = Path(tmp)
+            abort = {"on": True}
+            original_write = server.handler._write
+
+            def aborting_write(handler_self, data, slow):
+                if abort["on"] and len(data) > 1:
+                    sent = max(1, len(data) // 3)
+                    handler_self.wfile.write(data[:sent])
+                    handler_self.wfile.flush()
+                    type(handler_self).bytes_served += sent
+                    handler_self.close_connection = True
+                    return
+                original_write(handler_self, data, slow)
+
+            server.handler._write = aborting_write
+            settings = Settings(download_dir=str(root))
+            settings.chunks_per_file = 1
+            settings.retries = 0
+            settings.max_concurrent = 1
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"), \
+                    mock.patch("jdlite.manager.FILE_RETRIES", 0):
+                manager = self._manager(str(root), settings)
+                try:
+                    package = manager.add_package("Fail")
+                    link = manager.add_link(
+                        package, url=server.url("/file.bin"),
+                        name="file.bin", size=len(payload))
+                    done_path = root / "done.bin"
+                    done_path.parent.mkdir(parents=True, exist_ok=True)
+                    done_path.write_bytes(b"done")
+                    done = manager.add_link(
+                        package, url="https://example.com/done.bin",
+                        name="done.bin", size=4)
+                    done.path = str(done_path)
+                    done.state = State.FINISHED
+
+                    manager.start_links([link.uid])
+                    self._wait_until(
+                        manager,
+                        lambda: (link.state == State.FAILED
+                                 and link.uid not in manager._threads),
+                        timeout=20,
+                    )
+                    part = Path(link.path + ".part")
+                    meta = Path(link.path + ".part.json")
+                    self.assertTrue(part.exists(),
+                                    "a failed resumable job must keep its .part file")
+                    self.assertTrue(meta.exists(),
+                                    "a failed resumable job must keep its resume map")
+                    meta_tmp = Path(str(meta) + ".tmp")
+                    meta_tmp.write_bytes(b"stale meta temp")
+                    saved = json.loads(meta.read_text(encoding="utf-8"))
+                    self.assertGreater(sum(int(row.get("done") or 0)
+                                           for row in saved.get("segments", [])), 0)
+                    self.assertIsNotNone(manager.lookup(link.uid),
+                                         "the failed download must stay in the list")
+                    self.assertIn(link, package.links)
+
+                    # Clean finished removes completed rows only; the failed
+                    # download and its temp data stay until manual removal.
+                    self.assertEqual(manager.remove_finished(), 1)
+                    self.assertIsNone(manager.lookup(done.uid))
+                    self.assertIsNotNone(manager.lookup(link.uid))
+                    self.assertIn(link, package.links)
+                    self.assertTrue(part.exists())
+                    self.assertTrue(meta.exists())
+
+                    # A manual Start resumes from the kept partial data.
+                    abort["on"] = False
+                    manager.start_links([link.uid])
+                    self._wait_until(
+                        manager,
+                        lambda: (link.state == State.FINISHED
+                                 and link.uid not in manager._threads),
+                        timeout=20,
+                    )
+                    self.assertEqual(link.state, State.FINISHED, link.error)
+                    self.assertEqual(Path(link.path).read_bytes(), payload)
+                    self.assertFalse(part.exists())
+                    self.assertFalse(meta.exists())
+                    self.assertFalse(meta_tmp.exists(),
+                                     "a finished download must remove .part.json.tmp")
+                finally:
+                    manager.shutdown()
+
+    def test_failed_ytdlp_job_keeps_temp_until_manually_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "yt-dlp"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "output = args[args.index('-o') + 1]\n"
+                "with open(output + '.part', 'wb') as handle:\n"
+                "    handle.write(b'partial media')\n"
+                "print('ERROR: connection reset by peer')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            settings = Settings(download_dir=str(root))
+            settings.ytdlp_path = str(fake)
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"), \
+                    mock.patch("jdlite.manager.FILE_RETRIES", 0):
+                manager = self._manager(str(root), settings)
+                try:
+                    package = manager.add_package("Media")
+                    link = manager.add_link(
+                        package, url="https://example.com/watch",
+                        name="clip.mp4", engine="ytdlp")
+                    manager.start_links([link.uid])
+                    self._wait_until(
+                        manager,
+                        lambda: (link.state == State.FAILED
+                                 and link.uid not in manager._threads),
+                        timeout=20,
+                    )
+                    part = Path(link.path + ".part")
+                    self.assertTrue(part.exists(),
+                                    "a failed yt-dlp job must keep its partial file")
+                    self.assertEqual(manager.remove_finished(), 0)
+                    self.assertIsNotNone(manager.lookup(link.uid),
+                                         "the failed download must stay in the list")
+                    self.assertTrue(part.exists())
+
+                    manager.remove_links([link.uid])
+                    self.assertIsNone(manager.lookup(link.uid))
+                    self.assertFalse(part.exists(),
+                                     "manual removal deletes the failed temp file")
+                finally:
+                    manager.shutdown()
+
 
 class WindowFeatureIntegrationTest(unittest.TestCase):
     @classmethod
@@ -1104,6 +2323,113 @@ class WindowFeatureIntegrationTest(unittest.TestCase):
                 return
             QTest.qWait(50)
         self.fail("LinkGrabber did not finish")
+
+    def test_clean_finished_keeps_failed_download_until_manual_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, _grabber):
+                package = manager.add_package("Failed")
+                link = manager.add_link(
+                    package, url="https://example.com/part.bin", name="part.bin")
+                link.state = State.FAILED
+                link.error = "connection failed"
+                part = Path(link.path + ".part")
+                meta = Path(link.path + ".part.json")
+                part.parent.mkdir(parents=True, exist_ok=True)
+                part.write_bytes(b"partial data")
+                meta.write_text("{}", encoding="utf-8")
+                done_path = Path(tmp) / "done.bin"
+                done_path.write_bytes(b"done")
+                done = manager.add_link(
+                    package, url="https://example.com/done.bin", name="done.bin")
+                done.path = str(done_path)
+                done.state = State.FINISHED
+                window.tree.rebuild()
+                self.app.processEvents()
+
+                window._actions["clean"].trigger()
+                self.app.processEvents()
+                self.assertIsNone(manager.lookup(done.uid))
+                self.assertIsNotNone(manager.lookup(link.uid))
+                self.assertTrue(part.exists())
+                self.assertTrue(meta.exists())
+                self.assertIn(link.uid, window.tree._link_items)
+
+                item = window.tree._link_items[link.uid]
+                window.tree.clearSelection()
+                item.setSelected(True)
+                self.app.processEvents()
+                window._actions["remove"].trigger()
+                self.app.processEvents()
+                self.assertIsNone(manager.lookup(link.uid))
+                self.assertFalse(part.exists())
+                self.assertFalse(meta.exists())
+
+    def test_clean_errors_button_follows_clean_finished_and_removes_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._window(tmp) as (window, manager, _grabber):
+                package = manager.add_package("Errors")
+                failed = manager.add_link(
+                    package, url="https://example.com/failed.bin", name="failed.bin")
+                failed.state = State.FAILED
+                failed.error = "connection failed"
+                part = Path(failed.path + ".part")
+                meta = Path(failed.path + ".part.json")
+                meta_tmp = Path(failed.path + ".part.json.tmp")
+                part.parent.mkdir(parents=True, exist_ok=True)
+                part.write_bytes(b"partial data")
+                meta.write_text("{}", encoding="utf-8")
+                meta_tmp.write_bytes(b"")
+                done_path = Path(tmp) / "done.bin"
+                done_path.write_bytes(b"done")
+                done = manager.add_link(
+                    package, url="https://example.com/done.bin", name="done.bin")
+                done.path = str(done_path)
+                done.state = State.FINISHED
+                orphan = Path(tmp) / "Pkg" / "orphan.gguf.part.json.tmp"
+                orphan.parent.mkdir(parents=True, exist_ok=True)
+                orphan.write_bytes(b"")
+                final_payload = Path(tmp) / "Pkg" / "movie.mp4"
+                final_payload.write_bytes(b"final")
+                active_pkg = manager.add_package("Active")
+                active = manager.add_link(
+                    active_pkg, url="https://example.com/active.bin",
+                    name="active.bin")
+                active.state = State.ACTIVE
+                active_temp = Path(active.path + ".part")
+                active_temp.parent.mkdir(parents=True, exist_ok=True)
+                active_temp.write_bytes(b"active partial")
+                window.tree.rebuild()
+                self.app.processEvents()
+
+                buttons = {button.text(): button
+                           for button in window.findChildren(QPushButton)
+                           if button.text() in ("Clean finished", "Clean errors")}
+                self.assertEqual(set(buttons), {"Clean finished", "Clean errors"})
+                top = buttons["Clean finished"].parentWidget().layout().itemAt(0).layout()
+                self.assertEqual(top.indexOf(buttons["Clean errors"]),
+                                 top.indexOf(buttons["Clean finished"]) + 1)
+                self.assertIn("clean_errors", window._actions)
+
+                buttons["Clean errors"].click()
+                deadline = time.monotonic() + 5
+                while (window._clean_thread is not None
+                       and time.monotonic() < deadline):
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.app.processEvents()
+                self.assertIsNone(window._clean_thread,
+                                  "the background sweep did not finish")
+                self.assertIsNone(manager.lookup(failed.uid))
+                self.assertFalse(part.exists())
+                self.assertFalse(meta.exists())
+                self.assertFalse(meta_tmp.exists())
+                self.assertIsNotNone(manager.lookup(done.uid))
+                self.assertTrue(done_path.exists())
+                self.assertFalse(orphan.exists(),
+                                 "Clean errors must remove orphaned .part.json.tmp")
+                self.assertTrue(final_payload.exists())
+                self.assertTrue(active_temp.exists())
+                self.assertIsNotNone(manager.lookup(active.uid))
 
     def test_add_container_button_loads_a_selected_pls_file(self):
         payload = b"container payload"

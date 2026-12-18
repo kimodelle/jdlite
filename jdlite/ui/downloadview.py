@@ -418,9 +418,6 @@ class DownloadTree(QTreeWidget):
     def selected_package_uids(self) -> list[str]:
         return [uid for kind, uid in self.selected_kinds() if kind == "package"]
 
-    def all_link_uids(self) -> list[str]:
-        return list(self._link_items.keys())
-
     def _emit_selection(self) -> None:
         uids = self.selected_link_uids()
         info: dict = {"count": len(uids), "size": 0, "remaining": 0, "speed": 0.0}

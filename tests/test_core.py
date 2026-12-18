@@ -1069,6 +1069,36 @@ class ResumeMetaTest(unittest.TestCase):
             thread.join(timeout=10)
 
 
+    def test_meta_write_failure_removes_its_temp_file(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "meta.bin"
+            job = HttpJob("https://example.com/meta.bin",
+                          JobOptions(dest=dest, chunks=2))
+            job._segments = job._plan(8)
+            job._size = 8
+            job.part.write_bytes(b"x" * 8)
+            temp = Path(str(dest) + ".part.json.tmp")
+            with mock.patch("jdlite.engine_http.os.replace",
+                            side_effect=OSError("disk full")):
+                job._save_meta()
+            self.assertFalse(temp.exists())
+            self.assertFalse(Path(str(dest) + ".part.json").exists())
+
+    def test_stale_meta_temp_is_removed_after_success(self):
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(PAYLOAD) as server:
+            dest = Path(tmp) / "finished.bin"
+            stale = Path(str(dest) + ".part.json.tmp")
+            stale.write_bytes(b"")
+            job = HttpJob(server.url("/file.bin"),
+                          JobOptions(dest=dest, chunks=2))
+            job.run()
+            self.assertEqual(sha(dest), PAYLOAD_HASH)
+            self.assertFalse(Path(str(dest) + ".part").exists())
+            self.assertFalse(Path(str(dest) + ".part.json").exists())
+            self.assertFalse(stale.exists())
+
 class ResumeIntegrityTest(unittest.TestCase):
     """A stored segment map must never turn a damaged part into a "success"."""
 

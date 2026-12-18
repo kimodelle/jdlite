@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
+import re
+import shutil
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,11 +33,312 @@ from .packagizer import prepare_package
 from .plugins import host_label
 from .stats import StatsTracker
 from .store import read_json, write_json
-from .ytdlp_artifacts import download_artifacts
+from .ytdlp_artifacts import DIRECT_PARTIAL_SUFFIXES, download_artifacts
 
 log = logging.getLogger(__name__)
 
 FILE_RETRIES = 2  # retries of a whole link, on top of per-connection retries
+_MAX_REMEMBERED_ROOTS = 32
+_ORPHAN_TEMP_FRAGMENT = re.compile(r"\.part-Frag\d+$")
+
+
+def _is_orphan_temp_name(name: str) -> bool:
+    """True for a known unfinished temp artifact name (never a final payload)."""
+    return name.endswith(DIRECT_PARTIAL_SUFFIXES) or bool(
+        _ORPHAN_TEMP_FRAGMENT.search(name))
+
+
+def _remove_temp_path(path: Path) -> None:
+    """Delete one temp artifact; yt-dlp sometimes leaves a .temp folder."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _path_keys(path: str | Path) -> set[str]:
+    raw = Path(path).expanduser()
+    keys = {str(raw)}
+    try:
+        keys.add(str(raw.resolve(strict=False)))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return keys
+
+
+def _is_within(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _folder_id(path: Path) -> tuple[int, int] | None:
+    """Device and inode of the folder that holds *path*, or None if unreadable.
+
+    An unmounted drive leaves its mount-point folder behind, but that folder
+    then points at the underlying filesystem with another device or inode.
+    This lets finished-path pruning tell an absent drive from a deleted file.
+    """
+    try:
+        info = os.stat(path.parent)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _parse_folder_id(value: object) -> tuple[int, int] | None:
+    """Read a saved ``[device, inode]`` pair, or return None when invalid."""
+    if (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(isinstance(part, int) and not isinstance(part, bool)
+                    and part >= 0 for part in value)):
+        return (value[0], value[1])
+    return None
+
+
+def _directory_is_temp_only(path: Path) -> bool:
+    """True when a candidate .temp folder holds only known temp artifacts."""
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    return False
+                if entry.is_dir(follow_symlinks=False):
+                    if not _is_orphan_temp_name(entry.name):
+                        return False
+                    if not _directory_is_temp_only(Path(entry.path)):
+                        return False
+                elif not _is_orphan_temp_name(entry.name):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def _normalise_sweep_roots(roots: list[Path]) -> list[Path]:
+    resolved_roots: list[Path] = []
+    for raw in roots:
+        try:
+            candidate = Path(raw).expanduser()
+            lexical = Path(os.path.abspath(candidate))
+            if not lexical.is_dir():
+                continue
+            root = lexical.resolve(strict=True)
+            if root != lexical:
+                # Never follow a symlink at or above a sweep root.
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if any(root == other or _is_within(other, root)
+               for other in resolved_roots):
+            continue
+        resolved_roots = [other for other in resolved_roots
+                          if not _is_within(root, other)]
+        resolved_roots.append(root)
+    return resolved_roots
+
+
+def _protected_keys(protected_paths: set[str] | list[str]) -> set[str]:
+    protected: set[str] = set()
+    for raw in protected_paths:
+        if raw:
+            protected.update(_path_keys(raw))
+    return protected
+
+
+def _has_protected_below(directory: Path, protected: set[str]) -> bool:
+    keys = _path_keys(directory)
+    for value in protected:
+        protected_path = Path(value)
+        if value in keys or protected_path == directory or _is_within(
+                directory, protected_path):
+            return True
+    return False
+
+
+@dataclass
+class OrphanSweepPlan:
+    """Temp artifacts found by a read-only walk of the download roots."""
+
+    candidates: list[Path] = field(default_factory=list)
+    remaining: list[str] = field(default_factory=list)
+
+
+def plan_orphan_temp_sweep(roots: list[Path],
+                           protected_paths: set[str] | list[str]
+                           ) -> OrphanSweepPlan:
+    """Walk *roots* and plan which temp artifacts can be deleted.
+
+    Only known unfinished artifact names are candidates. Symlinks are never
+    followed or planned for deletion, protected paths are never planned, and
+    non-temp files inside a ``.temp`` folder stop the folder from being
+    removed as a whole. This function deletes nothing, so it can run off the
+    UI thread.
+    """
+    resolved_roots = _normalise_sweep_roots(roots)
+    protected = _protected_keys(protected_paths)
+    plan = OrphanSweepPlan()
+    seen_remaining: set[str] = set()
+
+    def report(path: Path) -> None:
+        key = str(path)
+        if key not in seen_remaining:
+            seen_remaining.add(key)
+            plan.remaining.append(key)
+
+    def is_protected(path: Path) -> bool:
+        return bool(_path_keys(path) & protected)
+
+    for root in resolved_roots:
+        errors: list[OSError] = []
+        for dirpath, dirnames, filenames in os.walk(
+                root, topdown=True, followlinks=False, onerror=errors.append):
+            base = Path(dirpath)
+            kept_dirs: list[str] = []
+            for name in dirnames:
+                entry = base / name
+                if entry.is_symlink():
+                    if _is_orphan_temp_name(name):
+                        report(entry)
+                    continue
+                if not _is_orphan_temp_name(name):
+                    kept_dirs.append(name)
+                    continue
+                if not _is_within(root, entry):
+                    continue
+                if is_protected(entry):
+                    # Owned temp directory: keep the whole subtree intact.
+                    continue
+                if _has_protected_below(entry, protected):
+                    # A normal folder whose name ends with a temp suffix:
+                    # descend and sweep only unowned temp artifacts inside.
+                    kept_dirs.append(name)
+                    continue
+                if _directory_is_temp_only(entry):
+                    plan.candidates.append(entry)
+                    continue
+                kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in filenames:
+                if not _is_orphan_temp_name(name):
+                    continue
+                entry = base / name
+                if not _is_within(root, entry):
+                    continue
+                if entry.is_symlink():
+                    report(entry)
+                    continue
+                try:
+                    resolved = entry.resolve(strict=False)
+                except (OSError, RuntimeError, ValueError):
+                    report(entry)
+                    continue
+                if not _is_within(root, resolved):
+                    continue
+                if is_protected(entry):
+                    continue
+                plan.candidates.append(entry)
+        for error in errors:
+            filename = getattr(error, "filename", None)
+            if filename:
+                report(Path(filename))
+    return plan
+
+
+def apply_orphan_temp_sweep(roots: list[Path],
+                            protected_paths: set[str] | list[str],
+                            plan: OrphanSweepPlan) -> tuple[int, list[str]]:
+    """Delete planned candidates after re-checking them against fresh state.
+
+    Call this on the thread that owns the download queue. Each candidate is
+    checked again for symlinks, root boundaries, protection and folder
+    contents, because the plan may come from a worker thread while new links
+    were added.
+    """
+    resolved_roots = _normalise_sweep_roots(roots)
+    protected = _protected_keys(protected_paths)
+    removed = 0
+    remaining = list(plan.remaining)
+    seen_remaining = set(remaining)
+
+    def report(path: Path) -> None:
+        key = str(path)
+        if key not in seen_remaining:
+            seen_remaining.add(key)
+            remaining.append(key)
+
+    for raw in plan.candidates:
+        try:
+            lexical = Path(os.path.abspath(raw))
+        except (OSError, RuntimeError, ValueError):
+            continue
+        root = next((item for item in resolved_roots
+                     if lexical != item and _is_within(item, lexical)), None)
+        if root is None or not _is_orphan_temp_name(lexical.name):
+            continue
+        try:
+            if lexical.is_symlink():
+                report(lexical)
+                continue
+            if not lexical.exists():
+                continue
+            if lexical.resolve(strict=False) != lexical:
+                # A parent folder was replaced by a symlink after planning.
+                continue
+            if bool(_path_keys(lexical) & protected):
+                continue
+            if lexical.is_dir():
+                if _has_protected_below(lexical, protected):
+                    continue
+                if not _directory_is_temp_only(lexical):
+                    continue
+            elif not lexical.is_file():
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        _remove_temp_path(lexical)
+        if lexical.exists() or lexical.is_symlink():
+            report(lexical)
+        else:
+            removed += 1
+    return removed, remaining
+
+
+def sweep_orphan_temp_sidecars(roots: list[Path],
+                               protected_paths: set[str] | list[str]
+                               ) -> tuple[int, list[str]]:
+    """Delete orphaned temp sidecars strictly inside *roots*.
+
+    Only known unfinished artifact names are candidates. Symlinks are never
+    followed or deleted, protected paths are never touched, and non-temp files
+    inside a ``.temp`` folder stop the folder from being removed as a whole.
+    Returns ``(removed_count, remaining_paths)``.
+    """
+    plan = plan_orphan_temp_sweep(roots, protected_paths)
+    return apply_orphan_temp_sweep(roots, protected_paths, plan)
+
+
+@dataclass
+class CleanupReport:
+    """Result of the Clean errors action."""
+
+    failed_links: int = 0
+    orphan_files: int = 0
+    remaining: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CleanupRequest:
+    """Snapshot taken before the orphan sweep is planned off the UI thread."""
+
+    failed_links: int
+    roots: list[Path]
+    protected: set[str]
+
 
 
 @dataclass
@@ -85,6 +389,20 @@ class DownloadManager(QObject):
         self._settled: set[str] = set()
         self._running = True
         self._taken_paths: set[str] = set()
+        #: Completed payload paths that must never be cleaned as temp files,
+        #: including after their row is removed or the app restarts.
+        self._final_payloads: set[str] = set()
+        #: Device and inode of each finished payload's folder when it was last
+        #: seen. A different folder id means the drive may be unmounted.
+        self._final_payload_folders: dict[str, tuple[int, int]] = {}
+        #: Payloads whose Remove and delete files could not run yet (for
+        #: example on an unmounted drive). The folder id in
+        #: _final_payload_folders decides when the same folder returns; a
+        #: pending path without a folder id is dropped and stays protected.
+        self._pending_deletions: set[str] = set()
+        #: Current and previous download roots. Persisted so Clean errors can
+        #: still sweep temp files in a folder JDLite no longer downloads to.
+        self._remembered_roots: list[str] = []
         # Cookies learned while scraping are session data, not queue state:
         # keep them in memory so downloads.json never stores a login cookie.
         self._link_cookies: dict[str, list[dict]] = {}
@@ -109,6 +427,7 @@ class DownloadManager(QObject):
         #: completion must neither repeat them nor claim a clean finish.
         self._notified_failures: set[str] = set()
         self._closing = False
+        self._destination_scope_at = self._destination_scope()
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
@@ -124,6 +443,49 @@ class DownloadManager(QObject):
     def load(self) -> None:
         data = read_json(self._store_path(), {})
         packages: list[Package] = []
+        if isinstance(data, dict):
+            raw_finished = data.get("finished_paths")
+            if isinstance(raw_finished, list):
+                self._final_payloads.update(
+                    str(path) for path in raw_finished
+                    if isinstance(path, str) and path)
+            raw_pending = data.get("pending_deletions")
+            pending_paths: set[str] = set()
+            if isinstance(raw_pending, list):
+                for raw_path in raw_pending:
+                    if isinstance(raw_path, str) and raw_path:
+                        pending_paths.add(raw_path)
+                        self._final_payloads.add(raw_path)
+            elif isinstance(raw_pending, dict):
+                # Interim saves stored a path -> folder id table. Keep those
+                # paths protected, but never load them as pending deletes.
+                for raw_path in raw_pending:
+                    if isinstance(raw_path, str) and raw_path:
+                        self._final_payloads.add(raw_path)
+            raw_folders = data.get("finished_folders")
+            if isinstance(raw_folders, dict):
+                for raw_path, folder in raw_folders.items():
+                    parsed = _parse_folder_id(folder)
+                    if (isinstance(raw_path, str)
+                            and raw_path in self._final_payloads
+                            and parsed is not None):
+                        self._final_payload_folders[raw_path] = parsed
+            # A pending delete needs its saved folder id. Without one it is
+            # cancelled at parse time and the path stays protected.
+            self._pending_deletions.update(
+                path for path in pending_paths
+                if path in self._final_payload_folders)
+            raw_roots = data.get("download_roots")
+            if isinstance(raw_roots, list):
+                for raw in raw_roots:
+                    if not isinstance(raw, str) or not raw.strip():
+                        continue
+                    try:
+                        candidate = Path(raw).expanduser()
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    if candidate.is_absolute():
+                        self._remember_saved_root(candidate)
         raw_packages = data.get("packages", []) if isinstance(data, dict) else []
         for raw in raw_packages:
             if not isinstance(raw, dict):
@@ -150,6 +512,10 @@ class DownloadManager(QObject):
                     # explicit decision (and never re-fetch a deleted payload).
                     link.state = State.OFFLINE
                     link.error = "file is missing"
+                if (link.path and link.state in (State.FINISHED, State.UNVERIFIED,
+                                                 State.SKIPPED)
+                        and Path(link.path).exists()):
+                    self._remember_final_payload(link.path)
                 if link.state == State.CHALLENGE:
                     meta = link.meta.get("challenge")
                     if not isinstance(meta, dict):
@@ -187,9 +553,42 @@ class DownloadManager(QObject):
         pending = sum(1 for _pkg, link in self._index.values() if link.is_pending())
         if packages:
             log.info("restored %s package(s), %s pending link(s)", len(packages), pending)
+        saved_scope = None
+        if isinstance(data, dict) and "download_dir" in data:
+            saved_scope = (str(data.get("download_dir") or ""),
+                           bool(data.get("folder_per_package", True)))
+        if saved_scope is not None and saved_scope[0]:
+            self._remember_saved_root(saved_scope[0])
+        if saved_scope is not None and saved_scope != self._destination_scope():
+            # The download folder changed while the application was closed;
+            # pending links follow it (and move their partial files) on load.
+            self._destination_scope_at = saved_scope
+            self.sync_download_dir()
+        else:
+            self._destination_scope_at = self._destination_scope()
+        self._remember_current_roots()
+        # Run saved deletes before capturing folder ids: a pending entry
+        # without a folder id must not gain the current folder id and delete.
+        self._process_pending_deletions()
+        # Older saves have no device ids. Capture them for payloads that are
+        # present now so a later unmount cannot make them look deleted.
+        for raw in list(self._final_payloads):
+            if raw not in self._final_payload_folders:
+                self._remember_final_payload(raw)
 
     def save(self) -> None:
+        self._remember_current_roots()
+        persisted_scope = self._destination_scope_at
         payload = {"version": 1, "saved": time.time(),
+                   "download_dir": persisted_scope[0],
+                   "folder_per_package": persisted_scope[1],
+                   "finished_paths": sorted(self._final_payloads),
+                   "finished_folders": {
+                       path: list(folder) for path, folder in
+                       sorted(self._final_payload_folders.items())
+                       if path in self._final_payloads},
+                   "pending_deletions": sorted(self._pending_deletions),
+                   "download_roots": list(self._remembered_roots),
                    "packages": [package.to_dict() for package in self.packages]}
         write_json(self._store_path(), payload)
         self._last_save = time.time()
@@ -214,9 +613,6 @@ class DownloadManager(QObject):
 
     def pending_count(self) -> int:
         return sum(1 for _pkg, link in self._index.values() if link.is_pending())
-
-    def active_count(self) -> int:
-        return sum(1 for _pkg, link in self._index.values() if link.state == State.ACTIVE)
 
     def _extraction_failures(self) -> list[Link]:
         """Finished downloads whose archive could not be extracted."""
@@ -477,6 +873,8 @@ class DownloadManager(QObject):
     def add_package(self, name: str, *, comment: str = "", folder: str = "") -> Package:
         clean_name = sanitize_filename(name, "Package")
         folder = self._normalise_folder(folder)
+        if folder and Path(folder).is_absolute():
+            self._remember_root(folder)
         # Identity is name + effective destination.  Two same-name packages
         # pointing at different folders must stay separate instead of silently
         # moving one package's links into the other's folder.
@@ -535,6 +933,11 @@ class DownloadManager(QObject):
                         finished=time.time(), comment=comment or "file on disk")
             package.links.append(link)
             self._index[link.uid] = (package, link)
+            # Register the local file like a loaded one, so cleanup protection
+            # never depends on call order.
+            self._taken_paths.add(link.path)
+            if path.exists():
+                self._remember_final_payload(link.path)
             self._touch()
             return link
         link_meta = dict(meta or {})
@@ -637,9 +1040,177 @@ class DownloadManager(QObject):
         return unique_path(candidate, self._taken_paths)
 
     @staticmethod
-    def _partial_sidecars(path: str, engine: str) -> list[Path]:
-        """Partial/state files that belong to a download destination."""
-        return download_artifacts(path, engine)
+    def _temp_sidecars(path: str, engine: str,
+                       cache: dict[Path, list[Path]] | None = None) -> list[Path]:
+        """Unfinished temp files a link owns (never the final payload).
+
+        Completed yt-dlp format streams are intermediates waiting for a merge,
+        so they count as temp data too; the finalized output at ``path`` never
+        matches the artifact naming. Local files own no temp sidecars.
+        """
+        if not path or engine == "file":
+            return []
+        return download_artifacts(path, engine, cache=cache)
+
+    def _protected_paths(self, own_paths: set[str],
+                         own_uid: str | None = None, *,
+                         excluded: set[str] | None = None) -> set[str]:
+        """Paths a temp cleanup must never delete.
+
+        This covers the link's own final paths, every reserved path, and the
+        final and temp files of other links. A yt-dlp format stream name can
+        otherwise collide with another link's payload (for example
+        ``movie.f137.mp4`` beside ``movie.mp4``). A batch passes *excluded*
+        for the links it is removing so their temp data may be cleaned; the
+        folder listing is cached for the whole pass.
+        """
+        protected = (set(own_paths) | set(self._taken_paths)
+                     | set(self._final_payloads))
+        skip = set(excluded or ())
+        if own_uid:
+            skip.add(own_uid)
+        entries_cache: dict[Path, list[Path]] = {}
+
+        def add_artifacts(path: str, engine: str) -> None:
+            for artifact in self._temp_sidecars(path, engine, entries_cache):
+                protected.add(str(artifact))
+
+        for uid, (_package, other) in self._index.items():
+            if uid in skip or not other.path:
+                continue
+            protected.add(other.path)
+            add_artifacts(other.path, other.engine)
+        for uid, (result_path, _size, _meta) in self._results.items():
+            if uid in skip or not result_path:
+                continue
+            protected.add(result_path)
+            found = self._index.get(uid)
+            engine = found[1].engine if found is not None else "http"
+            add_artifacts(result_path, engine)
+        return protected
+
+    @staticmethod
+    def _root_key(value: str | Path) -> str:
+        """Canonical absolute key for an active download root."""
+        text = str(value).strip()
+        if not text:
+            return ""
+        try:
+            return str(Path(text).expanduser().resolve(strict=False))
+        except (OSError, RuntimeError, ValueError):
+            return ""
+
+    @staticmethod
+    def _lexical_root(value: str | Path) -> Path | None:
+        """Absolute saved root path; None if it now traverses a symlink."""
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            path = Path(text).expanduser()
+            lexical = Path(os.path.abspath(path))
+            if lexical.resolve(strict=False) != lexical:
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return lexical
+
+    def _append_remembered_root(self, key: str) -> None:
+        if key in self._remembered_roots:
+            if self._remembered_roots[-1] == key:
+                return
+            self._remembered_roots.remove(key)
+        self._remembered_roots.append(key)
+        if len(self._remembered_roots) > _MAX_REMEMBERED_ROOTS:
+            del self._remembered_roots[:-_MAX_REMEMBERED_ROOTS]
+        self._dirty = True
+
+    def _remember_root(self, value: str | Path) -> None:
+        """Keep an active download root for later sweeps, newest last.
+
+        Active roots may be configured as symlinks, so they resolve to their
+        current target. Saved roots use ``_remember_saved_root`` instead.
+        """
+        key = self._root_key(value)
+        if key:
+            self._append_remembered_root(key)
+
+    def _remember_saved_root(self, value: str | Path) -> None:
+        """Keep a saved root without following a new symlink at its path."""
+        path = self._lexical_root(value)
+        if path is not None:
+            self._append_remembered_root(str(path))
+
+    def _package_download_roots(self) -> list[str]:
+        values: list[str] = []
+        for package in self.packages:
+            folder, _error = resolve_folder(package.folder)
+            if not folder:
+                continue
+            chosen = Path(folder).expanduser()
+            if chosen.is_absolute():
+                values.append(str(chosen))
+        return values
+
+    def _current_download_roots(self) -> list[str]:
+        """Download folders currently in use by settings and packages."""
+        values: list[str] = []
+        scope = self._destination_scope_at
+        if scope and scope[0]:
+            values.append(scope[0])
+        configured = str(self.settings.download_dir or "").strip()
+        if configured:
+            values.append(configured)
+        values.extend(self._package_download_roots())
+        return values
+
+    def _remember_current_roots(self) -> None:
+        """Record active roots without dropping older ones still in history."""
+        for value in self._current_download_roots():
+            self._remember_root(value)
+
+    def _download_roots(self) -> list[Path]:
+        """Current and remembered download folders the orphan sweep may scan."""
+        self._remember_current_roots()
+        roots: list[Path] = []
+        seen: set[str] = set()
+        # Active roots resolve configured folder symlinks. Saved roots must
+        # still match their recorded path, so a replaced symlink is skipped.
+        for value in self._current_download_roots():
+            key = self._root_key(value)
+            if key and key not in seen:
+                seen.add(key)
+                roots.append(Path(key))
+        for value in self._remembered_roots:
+            path = self._lexical_root(value)
+            if path is None:
+                continue
+            key = str(path)
+            if key not in seen:
+                seen.add(key)
+                roots.append(path)
+        return roots
+
+    # ------------------------------------------------------------------ destinations
+    def _destination_scope(self) -> tuple[str, bool]:
+        """Settings that decide where a folder-relative destination points."""
+        return (str(Path(self.settings.download_dir).expanduser()),
+                bool(self.settings.folder_per_package))
+
+    def sync_download_dir(self) -> bool:
+        """Remember the old and new download roots after a settings change."""
+        scope = self._destination_scope()
+        if scope == self._destination_scope_at:
+            return False
+        previous_scope = self._destination_scope_at
+        if previous_scope and previous_scope[0]:
+            self._remember_saved_root(previous_scope[0])
+        self._destination_scope_at = scope
+        if scope and scope[0]:
+            self._remember_root(scope[0])
+        self._dirty = True
+        self.save()
+        return True
 
     # ------------------------------------------------------------------ control
     def start_all(self) -> None:
@@ -815,9 +1386,27 @@ class DownloadManager(QObject):
 
     # ------------------------------------------------------------------ removal
     def remove_links(self, uids: list[str], *, delete_files: bool = False) -> None:
+        # Capture absolute package folders before an empty package disappears.
+        for folder in self._package_download_roots():
+            self._remember_root(folder)
         removed_packages: set[str] = set()
         challenge_removed = False
         affected_sets: list[tuple[Path, tuple[str, str]]] = []
+        removing = {uid for uid in uids if uid in self._index}
+        # One protection snapshot for the whole batch: every kept link's final
+        # and temp files stay safe, while links being removed may clean their
+        # own temp data. This avoids an O(N^2) folder scan per removal.
+        protected = self._protected_paths(set(), excluded=removing)
+        # Removed links can still own final payloads (a local-file link or a
+        # recorded result). A co-removed link's temp cleanup must never delete
+        # those files, so keep every batch member's final path protected.
+        for uid in removing:
+            _package, other = self._index[uid]
+            if other.path:
+                protected.add(other.path)
+            result = self._results.get(uid)
+            if result and result[0]:
+                protected.add(result[0])
         for uid in uids:
             found = self._index.pop(uid, None)
             if not found:
@@ -837,16 +1426,53 @@ class DownloadManager(QObject):
                 if thread is not None:
                     thread.join(timeout=2.0)
                 self._threads.pop(uid, None)
-            if delete_files:
-                targets = [link.path] if link.path else []
-                targets += [str(path) for path in
-                            self._partial_sidecars(link.path, link.engine)]
-                for path in targets:
-                    if path:
-                        try:
-                            Path(path).unlink(missing_ok=True)
-                        except OSError:
-                            pass
+            self._settled.discard(uid)
+            self._results.pop(uid, None)
+            self._notified_failures.discard(uid)
+            if delete_files and link.path:
+                target = Path(link.path).expanduser()
+                recorded = self._final_payload_folders.get(link.path)
+                current = _folder_id(target)
+                present = target.exists() or target.is_symlink()
+                if recorded is not None and current != recorded:
+                    # The folder is gone or now points at another filesystem,
+                    # such as the mount point of an absent drive. The path is
+                    # not ours to delete now; wait for the recorded folder.
+                    self._schedule_pending_deletion(link.path)
+                    self.logMessage.emit(
+                        "info",
+                        f"{link.name}: delete waits for the drive to return")
+                elif not present:
+                    self._forget_final_payload(link.path)
+                elif target.is_dir() and not target.is_symlink():
+                    # A directory payload is not a file to delete.
+                    self._remember_final_payload(link.path)
+                else:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        # The file is present but could not be deleted (for
+                        # example a read-only folder). Retry on a later tick.
+                        if self._schedule_pending_deletion(link.path):
+                            self.logMessage.emit(
+                                "info",
+                                f"{link.name}: delete failed; will retry")
+                        else:
+                            self.logMessage.emit(
+                                "warning", f"{link.name}: delete failed")
+                    else:
+                        self._forget_final_payload(link.path)
+                for path in self._temp_sidecars(link.path, link.engine):
+                    if str(path) not in protected:
+                        _remove_temp_path(path)
+            elif link.path:
+                # Removing a link from the list always discards its unfinished
+                # temp data; the final payload stays unless delete_files is set.
+                if Path(link.path).exists():
+                    self._remember_final_payload(link.path)
+                for path in self._temp_sidecars(link.path, link.engine):
+                    if str(path) not in protected:
+                        _remove_temp_path(path)
             if link.path:
                 self._taken_paths.discard(link.path)
             package.links.remove(link)
@@ -865,11 +1491,158 @@ class DownloadManager(QObject):
         self._recheck_sets(affected_sets)
 
     def remove_finished(self) -> int:
+        """Remove finished, already-present and offline links from the list.
+
+        Failed downloads are deliberately left alone: they keep any resumable
+        temp files and stay visible until the user removes them from the
+        download list.
+        """
         uids = [link.uid for _package, link in self._index.values()
                 if link.state in (State.FINISHED, State.SKIPPED, State.UNVERIFIED,
-                                  State.FAILED, State.OFFLINE)]
+                                  State.OFFLINE)]
         self.remove_links(uids, delete_files=False)
         return len(uids)
+
+    def remove_failed(self) -> int:
+        """Remove all failed downloads and delete their temporary files.
+
+        Also sweeps orphaned temp sidecars from the app's download roots.
+        """
+        return self.clean_errors().failed_links
+
+    def _remember_final_payload(self, path: str) -> None:
+        """Protect a finished payload and record its folder id if new."""
+        if not path:
+            return
+        self._final_payloads.add(path)
+        if path in self._final_payload_folders:
+            # Never replace a saved id: a same-name file on a mount point
+            # is not the payload.
+            return
+        try:
+            expanded = Path(path).expanduser()
+            present = expanded.exists() or expanded.is_symlink()
+        except (OSError, RuntimeError, ValueError):
+            return
+        if not present:
+            return
+        folder = _folder_id(expanded)
+        if folder is not None:
+            self._final_payload_folders[path] = folder
+            self._dirty = True
+
+    def _forget_final_payload(self, path: str) -> None:
+        """Drop a saved payload path, its folder id and any pending delete."""
+        self._final_payloads.discard(path)
+        self._final_payload_folders.pop(path, None)
+        self._pending_deletions.discard(path)
+        self._dirty = True
+
+    def _schedule_pending_deletion(self, path: str) -> bool:
+        """Protect a payload and queue its delete when a folder id is known."""
+        self._remember_final_payload(path)
+        self._dirty = True
+        if path not in self._final_payload_folders:
+            return False
+        self._pending_deletions.add(path)
+        return True
+
+    def _process_pending_deletions(self) -> None:
+        """Delete payloads whose folder returned, or forget them when gone.
+
+        The recorded folder id must match the payload folder before the delete
+        runs: a mount-point folder with another id is not the drive. A pending
+        path without a folder id is cancelled and stays protected. A path
+        reclaimed by a new link or result is left to it. Directories are
+        never deleted.
+        """
+        if not self._pending_deletions:
+            return
+        for raw in list(self._pending_deletions):
+            if (raw in self._taken_paths
+                    or any(result[0] == raw
+                           for result in self._results.values())):
+                # A new link or result now owns the path: stop the pending
+                # delete, but keep the payload protected.
+                self._pending_deletions.discard(raw)
+                self._dirty = True
+                continue
+            recorded = self._final_payload_folders.get(raw)
+            if recorded is None:
+                # Without a folder id, a mount-point file cannot be told
+                # from the payload: cancel the delete and keep protection.
+                self._pending_deletions.discard(raw)
+                self._dirty = True
+                continue
+            try:
+                target = Path(raw).expanduser()
+                if _folder_id(target) != recorded:
+                    continue
+                if not (target.exists() or target.is_symlink()):
+                    # The payload is gone from its recorded folder.
+                    self._forget_final_payload(raw)
+                    continue
+                if target.is_dir() and not target.is_symlink():
+                    # A directory is not a payload file: stop retrying, but
+                    # keep the path protected.
+                    self._pending_deletions.discard(raw)
+                    self._dirty = True
+                    continue
+                target.unlink()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            self._forget_final_payload(raw)
+            self.logMessage.emit(
+                "info", f"{target.name}: pending delete done")
+
+    def _prune_final_payloads(self) -> None:
+        """Forget saved payloads that are gone from the same folder.
+
+        A missing folder can be an unmounted drive, so its entries stay. A
+        mount-point folder can also still exist while its drive is away; its
+        folder id then differs from the id recorded when the payload was
+        present, so the entry also stays. A saved folder id is never replaced,
+        because a same-name file on a mount point is not the payload.
+        """
+        for raw in list(self._final_payloads):
+            if raw in self._pending_deletions:
+                continue
+            recorded = self._final_payload_folders.get(raw)
+            try:
+                path = Path(raw).expanduser()
+                if path.exists() or path.is_symlink():
+                    self._remember_final_payload(raw)
+                elif recorded is not None and _folder_id(path) == recorded:
+                    self._forget_final_payload(raw)
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+    def prepare_clean_errors(self) -> CleanupRequest:
+        """Remove failed links and snapshot what the orphan sweep must keep."""
+        self._prune_final_payloads()
+        roots = self._download_roots()
+        uids = [link.uid for _package, link in self._index.values()
+                if link.state == State.FAILED]
+        self.remove_links(uids, delete_files=False)
+        return CleanupRequest(failed_links=len(uids), roots=roots,
+                              protected=self._protected_paths(set()))
+
+    def apply_clean_errors(self, request: CleanupRequest,
+                           sweep: OrphanSweepPlan) -> CleanupReport:
+        """Delete a planned sweep with a fresh protection set.
+
+        Call this on the manager thread after the background walk.
+        """
+        removed, remaining = apply_orphan_temp_sweep(
+            request.roots, self._protected_paths(set()), sweep)
+        return CleanupReport(failed_links=request.failed_links,
+                             orphan_files=removed, remaining=remaining)
+
+    def clean_errors(self) -> CleanupReport:
+        """Run Clean errors: failed links plus orphaned temp sidecars."""
+        request = self.prepare_clean_errors()
+        sweep = plan_orphan_temp_sweep(request.roots, request.protected)
+        return self.apply_clean_errors(request, sweep)
 
     def rename_package(self, package_uid: str, name: str) -> None:
         package = self.find_package(package_uid)
@@ -898,7 +1671,7 @@ class DownloadManager(QObject):
             return False
         old_path = link.path
         if any(path.exists() for path in
-               self._partial_sidecars(old_path, link.engine)):
+               self._temp_sidecars(old_path, link.engine)):
             self.logMessage.emit("warning",
                                  f"{link.name}: partial data is already on disk")
             return False
@@ -939,7 +1712,7 @@ class DownloadManager(QObject):
             return False
         old_path = link.path
         if any(path.exists() for path in
-               self._partial_sidecars(old_path, link.engine)):
+               self._temp_sidecars(old_path, link.engine)):
             self.logMessage.emit("warning",
                                  f"{link.name}: partial data is already on disk")
             return False
@@ -959,6 +1732,7 @@ class DownloadManager(QObject):
     # ------------------------------------------------------------------ ticking
     def tick(self) -> None:
         self._drain_events()
+        self._process_pending_deletions()
         if not self._closing:
             self._schedule()
         now = time.monotonic()
@@ -1105,6 +1879,7 @@ class DownloadManager(QObject):
                 if extracted:
                     link.path = extracted
                     self._taken_paths.add(extracted)
+                    self._remember_final_payload(extracted)
                 for sibling_uid in (event[5] if len(event) > 5 else ()):
                     found_sibling = self._index.get(sibling_uid)
                     if not found_sibling:
@@ -1410,6 +2185,18 @@ class DownloadManager(QObject):
                     if head:
                         quality["label"] = f"{head} · {produced.lstrip('.')}"
         link.path = path
+        if path:
+            self._remember_final_payload(path)
+        # A finished download owns no temporary data. Clean leftovers from the
+        # planned and final names, including a stale .part.json.tmp left by an
+        # interrupted metadata write. Never touch another link's final or temp
+        # file whose name resembles a yt-dlp format stream.
+        own_paths = {candidate for candidate in (previous_path, path) if candidate}
+        protected = self._protected_paths(own_paths, link.uid)
+        for candidate in own_paths:
+            for artifact in self._temp_sidecars(candidate, link.engine):
+                if str(artifact) not in protected:
+                    _remove_temp_path(artifact)
         # The session cookie was only needed while running the job. Drop it on
         # success so finished links do not retain scraping credentials; a
         # failed link keeps it for an explicit retry.
