@@ -743,7 +743,7 @@ class CaptchaWindowTest(unittest.TestCase):
                 self.assertIn("Cloudflare",
                               window.captcha_panel.list.item(0).text())
                 self.assertEqual(window.actions["captchas"].text(),
-                                 "Captchas (1)")
+                                 "Hand-off (1)")
                 self.assertTrue(window.actions["captchas"].isChecked())
                 # Hiding the window to the tray must not make the action claim
                 # the dock is gone: it is still logically present.
@@ -792,7 +792,7 @@ class CaptchaWindowTest(unittest.TestCase):
                 self.assertEqual(progress.get("progress"), 1.0)
                 self.assertEqual(progress.get("text"), "100%")
                 self.assertEqual(manager.captcha_queue(), [])
-                self.assertEqual(window.actions["captchas"].text(), "Captchas")
+                self.assertEqual(window.actions["captchas"].text(), "Hand-off")
                 self.assertFalse(window.captcha_dock.isVisible())
                 self.assertIn("session=passed", server.last_challenge_cookie())
 
@@ -856,9 +856,20 @@ class CaptchaWindowTest(unittest.TestCase):
                 third = manager.add_link(package, url=server.url("/captcha.bin"),
                                          name="c.bin", size=len(PAYLOAD),
                                          skip_duplicates=False)
-                manager.start_all()
-                self._wait(window,
-                           lambda: len(manager.captcha_queue()) == 3,
+                # New links are queued. Park the later two so the first one
+                # alone reaches the challenge; starting three loopback jobs at
+                # once makes their queue order a thread race.
+                second.state = State.PAUSED
+                third.state = State.PAUSED
+                # Start one at a time so the queue order is the start order.
+                manager.start_links([first.uid])
+                self._wait(window, lambda: len(manager.captcha_queue()) == 1,
+                           label="the first queued challenge")
+                manager.start_links([second.uid])
+                self._wait(window, lambda: len(manager.captcha_queue()) == 2,
+                           label="the second queued challenge")
+                manager.start_links([third.uid])
+                self._wait(window, lambda: len(manager.captcha_queue()) == 3,
                            label="three queued challenges")
                 self.app.processEvents()
                 self.assertEqual(manager.captcha_queue()[0].uid, first.uid)

@@ -29,6 +29,7 @@ from .engine_ytdlp import (
     playlist_entries,
 )
 from .engines import JobError, JobOptions
+from .hosters import Hoster, HosterInfo, hoster_for, inspect_link
 from .net import (
     BLOCK,
     CONTAINER_EXTENSIONS,
@@ -646,6 +647,12 @@ class Analyzer:
         key = root
         label = host_label(root)
         self._emit("status", text=f"Checking {index}/{total}: {label}")
+        hoster = hoster_for(root)
+        if hoster is not None:
+            # The page is a file-host plugin link, not a page to crawl. Check
+            # it the way JDownloader's LinkGrabber does and stop here.
+            self._hoster_root(root, key, package_hint, hoster)
+            return
         self._emit("package", key=key,
                    name=self._package_name(root, package_hint=package_hint),
                    source=root)
@@ -741,6 +748,47 @@ class Analyzer:
             meta={"content_type": probe.content_type, "ranges": probe.ranges},
         )
         self._emit("link", key=key, candidate=candidate)
+
+    def _hoster_info(self, url: str, hoster: Hoster, referer: str = "") -> HosterInfo:
+        try:
+            return inspect_link(
+                hoster, url, headers=self._headers(url, referer),
+                timeout=min(20, self.settings.timeout),
+                proxy=self.settings.proxy, cookies=self._cookies)
+        except Exception as exc:  # a failed check must not lose the link
+            log.debug("hoster check failed for %s", url, exc_info=True)
+            return HosterInfo(online=None, comment=f"check failed: {exc}")
+
+    def _hoster_candidate(self, url: str, hoster: Hoster, info: HosterInfo,
+                          referer: str) -> Candidate:
+        if info.online is None:
+            availability = "unknown"
+        else:
+            availability = "online" if info.online else "offline"
+        return Candidate.make(
+            url, name=info.name, size=info.size, engine="http",
+            availability=availability, comment=info.comment, referer=referer,
+            meta={"hoster": hoster.key},
+        )
+
+    def _hoster_root(self, root: str, key: str, package_hint: str,
+                     hoster: Hoster) -> None:
+        info = self._hoster_info(root, hoster)
+        self._emit("package", key=key,
+                   name=self._package_name(root, info.name, package_hint),
+                   source=root, comment=hoster.label)
+        if self._stop.is_set():
+            return
+        self._emit("link", key=key,
+                   candidate=self._hoster_candidate(root, hoster, info, ""))
+
+    def _hoster_link(self, url: str, key: str, hoster: Hoster,
+                     referer: str) -> None:
+        info = self._hoster_info(url, hoster, referer)
+        if self._stop.is_set():
+            return
+        self._emit("link", key=key,
+                   candidate=self._hoster_candidate(url, hoster, info, referer))
 
     def _root_file(self, path: Path, package_hint: str) -> None:
         key = str(path)
@@ -845,12 +893,15 @@ class Analyzer:
         return self._is_probe_candidate(url) and bool(self._extractor_for(url))
 
     def _keep_page_link(self, url: str) -> bool:
-        """Keep a crawled link owned by an extractor or Hugging Face.
+        """Keep a crawled link owned by a hoster, extractor or Hugging Face.
 
+        JDownloader's LinkCrawler keeps URLs a host plugin supports even when
+        they have no file suffix; takefile/ex-load pages are such URLs.
         Hugging Face ``/resolve/`` and ``/raw/`` links are real files whatever
         their extension, so they survive the media extension filter too.
         """
-        return (self._keep_extractor_link(url)
+        return (hoster_for(url) is not None
+                or self._keep_extractor_link(url)
                 or is_huggingface_file_link(url))
 
     @staticmethod
@@ -1206,6 +1257,10 @@ class Analyzer:
         if is_huggingface_page_link(url):
             # Hugging Face viewer/navigation links are HTML pages, not files.
             # The /resolve/ or /raw/ link is the real download candidate.
+            return
+        hoster = hoster_for(url)
+        if hoster is not None:
+            self._hoster_link(url, key, hoster, referer)
             return
         if is_media_site(url):
             self._emit("link", key=key, candidate=Candidate.make(

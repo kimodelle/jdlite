@@ -21,7 +21,8 @@ from .destinations import (effective_folder as effective_destination,
 from .engine_http import HttpJob
 from .engine_ytdlp import YtdlpJob
 from .engines import (JobBase, JobCancelled, JobChallenge, JobError, JobOptions,
-                      JobStopped, Result)
+                      JobPassword, JobPasswordRejected, JobStopped, Result)
+from .hosters import hoster_for, hoster_named
 from .models import EXTRACTION_FAILED, Link, Package, State, apply_quality
 from .net import (CookieStore, RateLimiter, sanitize_filename, ts_source_output_name,
                   unique_media_path, unique_path)
@@ -38,7 +39,7 @@ FILE_RETRIES = 2  # retries of a whole link, on top of per-connection retries
 
 @dataclass
 class CaptchaEntry:
-    """One link parked in the captcha hand-off queue."""
+    """One link parked in the captcha/password hand-off queue."""
 
     uid: str
     name: str
@@ -48,6 +49,9 @@ class CaptchaEntry:
     detected: float
     #: The browser was handed this challenge (at least once).
     opened: bool = False
+    #: ``captcha`` opens the browser; ``password`` asks for the file password
+    #: in the same hand-off dock.
+    kind: str = "captcha"
 
 
 
@@ -84,7 +88,10 @@ class DownloadManager(QObject):
         # Cookies learned while scraping are session data, not queue state:
         # keep them in memory so downloads.json never stores a login cookie.
         self._link_cookies: dict[str, list[dict]] = {}
-        #: Captcha hand-off queue, oldest detection first when queried.
+        #: File passwords entered through the hand-off queue.  Memory only:
+        #: downloads.json must never contain a password.
+        self._link_passwords: dict[str, str] = {}
+        #: Captcha/password hand-off queue, oldest detection first when queried.
         self._challenges: dict[str, CaptchaEntry] = {}
         #: Installed by the window; absence keeps headless runs from opening a
         #: real browser.  Only the queue head is opened automatically.
@@ -161,6 +168,7 @@ class DownloadManager(QObject):
                                    or "Captcha required"),
                         provider=str(meta.get("provider") or ""),
                         detected=detected,
+                        kind=str(meta.get("kind") or "captcha"),
                     )
                 if (self.settings.auto_extract and link.state == State.FINISHED
                         and link.path and Path(link.path).exists()
@@ -227,13 +235,26 @@ class DownloadManager(QObject):
                       key=lambda entry: (entry.detected, entry.name))
 
     def captcha_queue(self) -> list[CaptchaEntry]:
-        """The hand-off queue, oldest challenge first."""
+        """The hand-off queue, oldest entry first."""
         return self._ordered_challenges()
 
     def _enter_challenge(self, package: Package, link: Link, reason: str,
                          provider: str = "", status: int = 0,
                          url: str = "") -> None:
         """Park a challenged link and hand the queue head to the browser."""
+        self._enter_handoff(package, link, reason, provider, status, url,
+                            kind="captcha", auto_open=True)
+
+    def _enter_password(self, package: Package, link: Link, reason: str,
+                        url: str = "") -> None:
+        """Park a password-protected link in the same hand-off queue."""
+        self._enter_handoff(package, link, reason, "Password", 0, url,
+                            kind="password", auto_open=False)
+
+    def _enter_handoff(self, package: Package, link: Link, reason: str,
+                       provider: str = "", status: int = 0, url: str = "",
+                       *, kind: str = "captcha", auto_open: bool = True) -> None:
+        """Park a link that needs the user, for a captcha or a password."""
         if link.state == State.CHALLENGE:
             return
         now = time.time()
@@ -249,6 +270,7 @@ class DownloadManager(QObject):
             "status": int(status or 0),
             "detected": now,
             "url": target_url,
+            "kind": kind,
         }
         self._challenges[link.uid] = CaptchaEntry(
             uid=link.uid,
@@ -257,6 +279,7 @@ class DownloadManager(QObject):
             reason=reason,
             provider=provider,
             detected=now,
+            kind=kind,
         )
         self._dirty = True
         # Persist the queue before handing off: a crash must not lose the
@@ -268,15 +291,22 @@ class DownloadManager(QObject):
             return
         self.linkUpdated.emit(link.uid)
         self.packageUpdated.emit(package.uid)
-        self.logMessage.emit(
-            "warning",
-            f"{link.name}: {reason} - solve it in the browser and import the session",
-        )
+        if kind == "password":
+            self.logMessage.emit(
+                "warning",
+                f"{link.name}: {reason} - enter the file password in the hand-off panel",
+            )
+        else:
+            self.logMessage.emit(
+                "warning",
+                f"{link.name}: {reason} - solve it in the browser and import the session",
+            )
         if first and self.settings.notify:
-            self.notification.emit("Captcha required", f"{link.name}: {reason}")
+            title = "Password required" if kind == "password" else "Captcha required"
+            self.notification.emit(title, f"{link.name}: {reason}")
         self.challengeAdded.emit(link.uid)
         self.challengesChanged.emit()
-        if first:
+        if first and auto_open:
             self._open_head_challenge()
 
     def open_challenge(self, uid: str) -> bool:
@@ -303,22 +333,25 @@ class DownloadManager(QObject):
                 "warning", f"{entry.name}: could not open the browser; open the link yourself")
             return False
         entry.opened = True
-        self.logMessage.emit("info", f"{entry.name}: opened the captcha in the browser")
+        noun = "password page" if entry.kind == "password" else "captcha"
+        self.logMessage.emit("info", f"{entry.name}: opened the {noun} in the browser")
         self.challengesChanged.emit()
         self.challengeOpened.emit(uid)
         return True
 
     def _open_head_challenge(self) -> None:
-        """Hand the queue head to the browser once, so tabs do not pile up.
+        """Hand the oldest captcha to the browser once, so tabs do not pile up.
 
-        Paused/stopped queues keep their challenges visible but must not pop a
-        browser: a challenge event can arrive just after Pause/Stop.
+        A password entry needs no browser and does not block a captcha behind
+        it.  Paused/stopped queues keep their entries visible but must not pop
+        a browser: a challenge event can arrive just after Pause/Stop.
         """
         if (self._closing or not self._running
                 or self.browser_opener is None or not self._challenges):
             return
-        head = self._ordered_challenges()[0]
-        if head.opened:
+        head = next((entry for entry in self._ordered_challenges()
+                     if entry.kind != "password"), None)
+        if head is None or head.opened:
             return
         self.open_challenge(head.uid)
 
@@ -336,6 +369,8 @@ class DownloadManager(QObject):
         if link.state != State.CHALLENGE or uid not in self._challenges:
             return "That link is no longer waiting for a captcha."
         entry = self._challenges[uid]
+        if entry.kind == "password":
+            return "Enter the file password, not session cookies."
         entries, error = parse_session(session, entry.url or link.url)
         if error:
             return error
@@ -360,22 +395,64 @@ class DownloadManager(QObject):
         self._open_head_challenge()
         return ""
 
+    def resume_password(self, uid: str, password: str) -> str:
+        """Store a file password in memory and resume the link.
+
+        Returns an empty string on success, or a user-facing reason.  The
+        password is never written to ``downloads.json``.
+        """
+        found = self._index.get(uid)
+        if found is None:
+            return "That link is no longer in the download list."
+        package, link = found
+        if link.state != State.CHALLENGE or uid not in self._challenges:
+            return "That link is no longer waiting for a password."
+        entry = self._challenges[uid]
+        if entry.kind != "password":
+            return "That link needs a session, not a file password."
+        value = password or ""
+        if not value.strip():
+            return "Enter the file password."
+        if len(value) > 200:
+            return "That password is too long."
+        self._link_passwords[uid] = value
+        self._challenges.pop(uid, None)
+        link.meta.pop("challenge", None)
+        link.error = ""
+        link.state = State.QUEUED
+        link.meta.pop("next_try", None)
+        link.meta.pop("attempts", None)
+        self._running = True
+        self._dirty = True
+        self.linkUpdated.emit(uid)
+        self.packageUpdated.emit(package.uid)
+        self.logMessage.emit(
+            "info", f"{link.name}: file password entered; resuming")
+        self.challengesChanged.emit()
+        self.save()
+        self._open_head_challenge()
+        return ""
+
     def skip_challenge(self, uid: str) -> bool:
         """Give up on a challenge without counting it as a download failure."""
         found = self._index.get(uid)
         if found is None or uid not in self._challenges:
             return False
         package, link = found
-        self._challenges.pop(uid, None)
+        entry = self._challenges.pop(uid)
+        self._link_passwords.pop(uid, None)
         link.meta.pop("challenge", None)
         link.state = State.FAILED
-        link.error = "captcha not solved"
+        password = entry.kind == "password"
+        link.error = "password not entered" if password else "captcha not solved"
         link.speed = 0.0
         link.connections = 0
         self._dirty = True
         self.linkUpdated.emit(uid)
         self.packageUpdated.emit(package.uid)
-        self.logMessage.emit("info", f"{link.name}: captcha skipped")
+        self.logMessage.emit(
+            "info", f"{link.name}: " + ("password prompt skipped" if password
+                                         else "captcha skipped"))
         self.challengesChanged.emit()
         self.save()
         self._open_head_challenge()
@@ -750,6 +827,7 @@ class DownloadManager(QObject):
             if key is not None and link.path:
                 affected_sets.append((Path(link.path).parent, key))
             self._link_cookies.pop(uid, None)
+            self._link_passwords.pop(uid, None)
             challenge_removed = (self._challenges.pop(uid, None) is not None
                                  or challenge_removed)
             job = self._jobs.pop(uid, None)
@@ -928,7 +1006,8 @@ class DownloadManager(QObject):
         if (link.state in (State.FINISHED, State.EXTRACTING, State.SKIPPED,
                            State.UNVERIFIED, State.CHALLENGE)
                 and kind in ("progress", "meta", "connections", "stopped",
-                             "cancelled", "failed", "challenge")):
+                             "cancelled", "failed", "failed_password",
+                             "challenge", "password")):
             return
 
         if kind == "progress":
@@ -995,6 +1074,17 @@ class DownloadManager(QObject):
                 int(event[4]) if len(event) > 4 else 0,
                 str(event[5]) if len(event) > 5 else "",
             )
+        elif kind == "password":
+            self._enter_password(
+                package,
+                link,
+                str(event[2]) if len(event) > 2 else "File password required",
+                str(event[3]) if len(event) > 3 else "",
+            )
+        elif kind == "failed_password":
+            self._on_failed(package, link,
+                            str(event[2]) if len(event) > 2 else "wrong password",
+                            wrong_password=True)
         elif kind == "failed":
             self._on_failed(package, link, str(event[2]) if len(event) > 2 else "error")
         elif kind == "extracted":
@@ -1106,10 +1196,10 @@ class DownloadManager(QObject):
     def _schedule(self) -> None:
         if not self._running:
             return
-        running = len(self._jobs)
-        limit = max(1, self.settings.max_concurrent)
-        if running >= limit:
+        job_limit = max(1, self.settings.max_concurrent)
+        if len(self._jobs) >= job_limit:
             return
+        host_limit_default = max(1, self.settings.max_per_host)
         now = time.time()
         candidates = [
             (package, link) for package, link in self._index.values()
@@ -1117,15 +1207,29 @@ class DownloadManager(QObject):
         ]
         candidates.sort(key=lambda item: (-item[1].priority, item[1].added))
         for package, link in candidates:
-            if len(self._jobs) >= limit:
+            if len(self._jobs) >= job_limit:
                 break
             if link.uid in self._jobs:
                 continue
             if float(link.meta.get("next_try") or 0) > now:
                 continue
-            if self._host_slots(link.host) >= max(1, self.settings.max_per_host):
+            host_limit = host_limit_default
+            if self._hoster_key(link):
+                # JDownloader's XFS plugins allow one free download per host at
+                # a time; ex-load explicitly reports a limit of 1. Extra slots
+                # only make the page flow fail.
+                host_limit = 1
+            if self._host_slots(link.host) >= host_limit:
                 continue
             self._start_link(package, link)
+
+    @staticmethod
+    def _hoster_key(link: Link) -> str:
+        key = link.meta.get("hoster")
+        if isinstance(key, str) and key and hoster_named(key) is not None:
+            return key
+        plugin = hoster_for(link.url)
+        return plugin.key if plugin is not None else ""
 
     def _host_slots(self, host: str) -> int:
         count = 0
@@ -1169,6 +1273,7 @@ class DownloadManager(QObject):
                     f"{link.name} already exists; its content was not verified",
                 )
                 return
+        hoster_key = self._hoster_key(link)
         account = self.accounts.for_host(link.host) or self.accounts.for_host(link.url)
         headers: dict[str, str] = {}
         referer = link.meta.get("referer")
@@ -1190,7 +1295,8 @@ class DownloadManager(QObject):
                     headers[name] = value
         options = JobOptions(
             dest=dest,
-            chunks=self.settings.chunks_per_file,
+            # XFileSharingPro free downloads are a single connection.
+            chunks=1 if hoster_key else self.settings.chunks_per_file,
             retries=self.settings.retries,
             timeout=self.settings.timeout,
             proxy=self.settings.proxy,
@@ -1203,8 +1309,10 @@ class DownloadManager(QObject):
             reserved_paths=self._taken_paths,
             username=account.username if account else "",
             password=account.password if account else "",
+            link_password=self._link_passwords.get(link.uid, ""),
             format_selector=str(quality.get("format") or ""),
             container=str(quality.get("container") or ""),
+            hoster=hoster_key,
         )
         emit = self._make_emitter(link.uid)
         job: JobBase
@@ -1256,6 +1364,13 @@ class DownloadManager(QObject):
             # Not a retryable failure: park it for the browser hand-off.
             self._events.put(("challenge", link.uid, exc.reason, exc.provider,
                               exc.status, exc.url))
+        except JobPassword as exc:
+            # Same: ask for the file password in the hand-off queue.
+            self._events.put(("password", link.uid, exc.reason, exc.url))
+        except JobPasswordRejected as exc:
+            # A rejected password is final; the manager clears it and retries
+            # only after the user starts the link again.
+            self._events.put(("failed_password", link.uid, str(exc)))
         except JobError as exc:
             self._events.put(("failed", link.uid, str(exc)))
         except Exception as exc:  # pragma: no cover - defensive
@@ -1299,6 +1414,7 @@ class DownloadManager(QObject):
         # success so finished links do not retain scraping credentials; a
         # failed link keeps it for an explicit retry.
         self._link_cookies.pop(link.uid, None)
+        self._link_passwords.pop(link.uid, None)
         link.downloaded = int(size or 0)
         link.size = max(int(size or 0), link.size or 0)
         link.finished = time.time()
@@ -1324,13 +1440,20 @@ class DownloadManager(QObject):
         if not owed:
             self._announce_completion(package)
 
-    def _on_failed(self, package: Package, link: Link, message: str) -> None:
+    def _on_failed(self, package: Package, link: Link, message: str, *,
+                   wrong_password: bool = False) -> None:
+        # Never clean temp data here: a failed job may resume from it, and the
+        # download stays in the list until the user removes it manually.
         attempts = int(link.meta.get("attempts") or 0) + 1
         link.meta["attempts"] = attempts
         link.error = message
         link.speed = 0.0
         link.connections = 0
-        permanent = any(marker in message for marker in
+        if wrong_password:
+            # A retry with the same rejected password cannot succeed.  Drop it
+            # so a later Start asks for the password again.
+            self._link_passwords.pop(link.uid, None)
+        permanent = wrong_password or any(marker in message for marker in
                         ("HTTP 404", "HTTP 410", "HTTP 403", "HTTP 401", "not available",
                          "yt-dlp: ERROR: Unsupported URL", "not installed"))
         if attempts <= FILE_RETRIES and not permanent:

@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import unquote, unquote_to_bytes, urljoin, urlsplit
+from urllib.parse import unquote, unquote_to_bytes, urlencode, urljoin, urlsplit
 
 from .config import DEFAULT_USER_AGENT
 
@@ -622,17 +622,61 @@ _SAFE_REDIRECT_HEADERS = frozenset({
 })
 
 
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    if scheme not in ("http", "https") or not host:
+        return None
+    return (scheme, host.lower(), port)
+
+
+def strip_cross_origin_headers(headers: dict[str, str], from_url: str,
+                               to_url: str) -> None:
+    """Drop custom and credential headers when *to_url* changes origin.
+
+    A hoster-resolved direct URL is a fresh request, so it has no redirect
+    history. Do not send the original page host's credentials or custom
+    LinkCrawler headers to a different host.
+    """
+    if _url_origin(from_url) == _url_origin(to_url):
+        return
+    for name in list(headers):
+        if name.lower() not in _SAFE_REDIRECT_HEADERS:
+            headers.pop(name, None)
+    for name in ("authorization", "cookie", "proxy-authorization"):
+        for key in [key for key in headers if key.lower() == name]:
+            headers.pop(key, None)
+
+
 def http_open(
     url: str,
     *,
     headers: dict[str, str] | None = None,
     method: str = "GET",
+    data: dict[str, str] | list[tuple[str, str]] | bytes | None = None,
     timeout: float = 40.0,
     proxy: str = "",
     cookies: CookieStore | None = None,
     max_redirects: int = 8,
 ) -> Response:
-    """Open ``url`` following redirects, keeping cookies when a jar is given."""
+    """Open ``url`` following redirects, keeping cookies when a jar is given.
+
+    ``data`` sends a form body (a mapping, field pairs or raw bytes).  Like a
+    browser and JDownloader's browser, a POST that answers 301/302/303 is
+    repeated as a GET without the body; 307/308 keep the POST.
+    """
+    body: bytes | None = None
+    if data is not None:
+        if isinstance(data, bytes):
+            body = data
+        else:
+            body = urlencode(list(data.items()) if isinstance(data, dict) else data)
+            body = body.encode("utf-8")
     base_headers = {
         "User-Agent": DEFAULT_USER_AGENT,
         "Accept": "*/*",
@@ -641,6 +685,8 @@ def http_open(
     }
     if headers:
         base_headers.update({key: value for key, value in headers.items() if value})
+    if body is not None:
+        base_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
     current = url
     origin: tuple[str, str, int] | None = None
     for _hop in range(max_redirects + 1):
@@ -691,7 +737,8 @@ def http_open(
                 request_headers["Proxy-Authorization"] = _basic_auth(
                     proxy_parts.username, proxy_parts.password or "")
         try:
-            conn.request(method, request_target, headers=request_headers)
+            conn.request(method, request_target, body=body,
+                         headers=request_headers)
             raw = conn.getresponse()
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
@@ -710,8 +757,11 @@ def http_open(
                     current = urljoin(current, location)
                 except ValueError as exc:
                     raise HttpError(f"invalid redirect URL: {exc}") from exc
-                if raw.status == 303:
+                if raw.status == 303 or (method == "POST"
+                                         and raw.status in (301, 302)):
                     method = "GET"
+                    body = None
+                    base_headers.pop("Content-Type", None)
                 continue
         return Response(conn, raw, current)
     raise HttpError("too many redirects")

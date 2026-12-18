@@ -39,6 +39,29 @@ class JobChallenge(JobError):
         self.url = url
 
 
+class JobPassword(JobError):
+    """A file page needs a password before the free-download form can run.
+
+    Like :class:`JobChallenge`, this parks the link in the same hand-off queue
+    instead of failing it: the user enters the file password, and the manager
+    resumes the job from the start with that value in memory.
+    """
+
+    def __init__(self, reason: str, url: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        #: The page that carries the password form.
+        self.url = url
+
+
+class JobPasswordRejected(JobError):
+    """The host refused the supplied file password.
+
+    A terminal failure, not a retry: the manager clears the stored password so
+    a later Start asks for it again instead of repeating the rejected value.
+    """
+
+
 @dataclass
 class Result:
     path: str
@@ -65,7 +88,13 @@ class JobOptions:
     cookie_entries: list[dict[str, Any]] = field(default_factory=list)
     username: str = ""
     password: str = ""
+    #: File password for a hoster page, entered through the hand-off queue.
+    #: Kept in memory only; never written to downloads.json.
+    link_password: str = ""
     format_selector: str = ""
+    #: Hoster plugin key (``takefile``/``exload``). The HTTP engine resolves
+    #: the file page to a direct URL before it probes or downloads.
+    hoster: str = ""
     #: Container the yt-dlp job must end up in; empty means the default
     #: (one MP4 for video), ``auto`` keeps whatever the source merges into.
     container: str = ""

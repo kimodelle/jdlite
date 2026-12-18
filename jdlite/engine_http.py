@@ -21,6 +21,7 @@ from typing import Any, Callable
 from .captcha import INSPECT_LIMIT, classify_document, classify_headers
 from .engines import (JobBase, JobCancelled, JobChallenge, JobError, JobOptions,
                       JobStopped, Result)
+from .hosters import hoster_for, hoster_named, resolve_link
 from .net import (
     BLOCK,
     CookieStore,
@@ -31,6 +32,7 @@ from .net import (
     name_from_url,
     same_content,
     sanitize_filename,
+    strip_cross_origin_headers,
     unique_path,
 )
 
@@ -87,6 +89,9 @@ class HttpJob(JobBase):
     ) -> None:
         super().__init__()
         self.url = url
+        #: A hoster page URL stays stable across direct-URL regenerations, so
+        #: it is the key a resumed partial download is compared against.
+        self.resume_url = url
         self.options = options
         self.limiter = limiter or RateLimiter(0)
         self.cookies = cookies or CookieStore()
@@ -119,6 +124,9 @@ class HttpJob(JobBase):
     def run(self) -> Result:
         self.dest.parent.mkdir(parents=True, exist_ok=True)
         try:
+            # A takefile/ex-load page must become a direct URL first, exactly
+            # where JDownloader's host plugin would run: at download start.
+            self._resolve_hoster()
             info = self._probe()
             self._size = info.size
             self._etag = info.etag
@@ -155,6 +163,46 @@ class HttpJob(JobBase):
         except (OSError, HttpError, http.client.HTTPException) as exc:
             self._save_meta()
             raise JobError(str(exc) or exc.__class__.__name__) from exc
+
+    def _resolve_hoster(self) -> None:
+        original_url = self.url
+        hoster = hoster_named(self.options.hoster) if self.options.hoster else None
+        if hoster is None:
+            # Stale or unknown metadata must not stop a URL the plugins know.
+            hoster = hoster_for(self.url)
+        if hoster is None:
+            return
+        self._emit("log", level="info",
+                   message=f"{hoster.label}: resolving the download page")
+        resolved = resolve_link(
+            hoster, self.url,
+            headers=dict(self.options.headers),
+            timeout=self.options.timeout,
+            proxy=self.options.proxy,
+            cookies=self.cookies,
+            password=self.options.link_password,
+            stop=self.stop,
+            cancelled=self.cancelled,
+            paused=lambda: self.pause_intent,
+            emit=self._emit,
+        )
+        # The direct URL may live on another host; never carry the page
+        # host's credentials or custom headers to it.
+        strip_cross_origin_headers(self.options.headers, original_url,
+                                   resolved.url)
+        if resolved.name and not self.known_name:
+            self.known_name = resolved.name
+        if resolved.name or resolved.size is not None:
+            self._emit("meta", size=resolved.size,
+                       name=sanitize_filename(
+                           self.known_name or resolved.name or self.dest.name,
+                           self.dest.name))
+        if resolved.referer:
+            # The direct URL is normally tied to the page that generated it.
+            self.options.headers.setdefault("Referer", resolved.referer)
+        self.url = resolved.url
+        self._emit("log", level="info",
+                   message=f"{hoster.label}: download link ready")
 
     # ------------------------------------------------------------------ probe
     def _probe(self) -> ProbeInfo:
@@ -331,7 +379,7 @@ class HttpJob(JobBase):
             # Older maps have no digests, so their prefixes cannot be trusted.
             log.info("discarding unverifiable resume data for %s", self.dest.name)
             return self._reset(planned)
-        if meta.get("size") != info.size or meta.get("url") != self.url:
+        if meta.get("size") != info.size or meta.get("url") != self.resume_url:
             return self._reset(planned)
         stored_etag, new_etag = str(meta.get("etag") or ""), info.etag or ""
         stored_lm, new_lm = str(meta.get("last_modified") or ""), info.last_modified or ""
@@ -736,7 +784,7 @@ class HttpJob(JobBase):
             ]
         data = {
             "version": 2,
-            "url": self.url,
+            "url": self.resume_url,
             "size": self._size,
             "etag": self._etag,
             "last_modified": self._last_modified,

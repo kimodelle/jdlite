@@ -190,7 +190,7 @@ class MainWindow(QMainWindow):
         self._make_action("scheduler", "Scheduler", "schedule", self._open_scheduler)
         self._make_action("stats", "Statistics", "graph", self._open_stats)
         self._make_action("clean", "Clean finished", "clean", self._clean_finished)
-        self._make_action("captchas", "Captchas", "captcha",
+        self._make_action("captchas", "Hand-off", "captcha",
                           self._toggle_captcha_dock,
                           tip="Captcha hand-off queue")
         self._actions["captchas"].setCheckable(True)
@@ -495,6 +495,7 @@ class MainWindow(QMainWindow):
 
         self.captcha_panel.openRequested.connect(self._open_captcha)
         self.captcha_panel.resumeRequested.connect(self._resume_captcha)
+        self.captcha_panel.passwordRequested.connect(self._resume_password)
         self.captcha_panel.skipRequested.connect(self._skip_captcha)
 
         self._clipboard_source.textAvailable.connect(self._on_clipboard_text)
@@ -1070,6 +1071,10 @@ class MainWindow(QMainWindow):
         if checked:
             self.captcha_dock.raise_()
 
+    def _handoff_entry(self, uid: str):
+        return next((entry for entry in self.manager.captcha_queue()
+                     if entry.uid == uid), None)
+
     def _refresh_captchas(self, show: bool = False) -> None:
         entries = self.manager.captcha_queue()
         self.captcha_panel.set_challenges(entries)
@@ -1091,7 +1096,7 @@ class MainWindow(QMainWindow):
         if action is None:
             return
         action.blockSignals(True)
-        action.setText(f"Captchas ({count})" if count else "Captchas")
+        action.setText(f"Hand-off ({count})" if count else "Hand-off")
         action.setChecked(self._captcha_pinned
                           or not self.captcha_dock.isHidden())
         action.blockSignals(False)
@@ -1100,6 +1105,12 @@ class MainWindow(QMainWindow):
         self._refresh_captchas(show=True)
         found = self.manager.lookup(uid)
         name = found[1].display_name if found else "A download"
+        entry = self._handoff_entry(uid)
+        if entry is not None and entry.kind == "password":
+            self._log("info", f"{name}: file password required")
+            self.statusBar().showMessage(
+                f"{name}: enter the file password in the hand-off panel", 8000)
+            return
         self._log("info", f"{name}: captcha required")
         self.statusBar().showMessage(
             f"{name}: solve the captcha in the browser, then import the session",
@@ -1131,7 +1142,11 @@ class MainWindow(QMainWindow):
         # action targeted so a later Import & resume cannot hit another link.
         self.captcha_panel.select_challenge(uid)
         self._sync_captcha_action()
-        if opened:
+        entry = self._handoff_entry(uid)
+        if opened and entry is not None and entry.kind == "password":
+            self.captcha_panel.set_message(
+                "Browser opened — enter the file password in the panel.")
+        elif opened:
             self.captcha_panel.set_message(
                 "Browser opened — solve the challenge, then paste the session.")
         else:
@@ -1150,11 +1165,26 @@ class MainWindow(QMainWindow):
         self.captcha_panel.set_message("")
         self.statusBar().showMessage(f"Session imported — resuming {name}", 6000)
 
+    def _resume_password(self, uid: str, password: str) -> None:
+        error = self.manager.resume_password(uid, password)
+        if error:
+            self.captcha_panel.set_message(error, error=True)
+            return
+        found = self.manager.lookup(uid)
+        name = found[1].display_name if found else "download"
+        self.captcha_panel.clear_password()
+        self.captcha_panel.set_message("")
+        self.statusBar().showMessage(f"Password entered — resuming {name}", 6000)
+
     def _skip_captcha(self, uid: str) -> None:
         found = self.manager.lookup(uid)
         name = found[1].display_name if found else "download"
+        entry = self._handoff_entry(uid)
+        password = entry is not None and entry.kind == "password"
         if self.manager.skip_challenge(uid):
-            self.statusBar().showMessage(f"Captcha skipped for {name}", 5000)
+            self.statusBar().showMessage(
+                f"Password prompt skipped for {name}" if password
+                else f"Captcha skipped for {name}", 5000)
 
     # ------------------------------------------------------------------ dialogs
     def _open_settings(self) -> None:

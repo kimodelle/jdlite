@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
@@ -31,6 +32,7 @@ class CaptchaPanel(QWidget):
 
     openRequested = pyqtSignal(str)
     resumeRequested = pyqtSignal(str, str)
+    passwordRequested = pyqtSignal(str, str)
     skipRequested = pyqtSignal(str)
 
     def __init__(self, colors: dict[str, str], parent: QWidget | None = None) -> None:
@@ -38,19 +40,19 @@ class CaptchaPanel(QWidget):
         self._colors = colors
         self._entries: dict[str, object] = {}
         self._uids: list[str] = []
+        self._mode_uid = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(5)
 
-        self.title = QLabel("Captcha hand-off")
+        self.title = QLabel("Captcha and password hand-off")
         self.title.setProperty("heading", True)
         root.addWidget(self.title)
         self.hint = QLabel(
-            "Challenged downloads wait here. Solve the first one in your "
-            "browser, then paste its cookies to resume it. When downloads are "
-            "running, resolving, skipping or removing the head opens the next "
-            "one."
+            "Challenged and password-protected downloads wait here. Solve a "
+            "captcha in your browser and paste its cookies, or enter the file "
+            "password in its own field. The queue keeps the links in order."
         )
         self.hint.setProperty("dim", True)
         self.hint.setWordWrap(True)
@@ -83,6 +85,25 @@ class CaptchaPanel(QWidget):
         self.session.setTabChangesFocus(True)
         side.addWidget(self.session)
 
+        self.password_row = QWidget()
+        password_layout = QHBoxLayout(self.password_row)
+        password_layout.setContentsMargins(0, 0, 0, 0)
+        password_layout.setSpacing(6)
+        self.password_label = QLabel("File password")
+        password_layout.addWidget(self.password_label)
+        self.password_edit = QLineEdit()
+        self.password_edit.setObjectName("password-value")
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setPlaceholderText("Enter the password for this file")
+        self.password_edit.returnPressed.connect(self._submit_password)
+        password_layout.addWidget(self.password_edit, 1)
+        self.password_button = QPushButton("Send password")
+        self.password_button.setObjectName("password-send")
+        self.password_button.setProperty("accent", True)
+        self.password_button.clicked.connect(self._submit_password)
+        password_layout.addWidget(self.password_button)
+        side.addWidget(self.password_row)
+
         buttons = QHBoxLayout()
         buttons.setSpacing(6)
         self.open_button = QPushButton("Open in browser")
@@ -113,6 +134,7 @@ class CaptchaPanel(QWidget):
         body.addLayout(side, 2)
         root.addLayout(body)
 
+        self.password_row.setVisible(False)
         self.set_challenges([])
 
     # ------------------------------------------------------------------ data
@@ -136,16 +158,16 @@ class CaptchaPanel(QWidget):
                 f"{entry.url}\n{entry.reason}\n"
                 + ("Browser opened" if entry.opened else "Waiting for the browser"))
             self.list.addItem(item)
-        self.list.blockSignals(False)
-        count = len(entries)
-        self.title.setText(
-            f"{count} challenge{'s' if count != 1 else ''} waiting"
-            if count else "No captcha waiting")
         if entries:
             row = self._uids.index(selected) if selected in self._uids else 0
             self.list.setCurrentRow(row)
         else:
             self.list.setCurrentRow(-1)
+        self.list.blockSignals(False)
+        count = len(entries)
+        self.title.setText(
+            f"{count} hand-off{'s' if count != 1 else ''} waiting"
+            if count else "Nothing waiting")
         self._selection_changed(self.list.currentRow())
 
     def selected_uid(self) -> str:
@@ -167,11 +189,11 @@ class CaptchaPanel(QWidget):
             self.list.scrollToItem(item)
         return True
 
-    def session_text(self) -> str:
-        return self.session.toPlainText()
-
     def clear_session(self) -> None:
         self.session.clear()
+
+    def clear_password(self) -> None:
+        self.password_edit.clear()
 
     def set_message(self, text: str, *, error: bool = False) -> None:
         color = self._colors["negative"] if error else self._colors["positive"]
@@ -179,11 +201,28 @@ class CaptchaPanel(QWidget):
         self.message.setText(text)
 
     # ------------------------------------------------------------------ actions
+    def _password_selected(self) -> bool:
+        entry = self._entries.get(self.selected_uid())
+        return entry is not None and getattr(entry, "kind", "captcha") == "password"
+
     def _selection_changed(self, _row: int) -> None:
         uid = self.selected_uid()
         entry = self._entries.get(uid)
+        password = self._password_selected()
+        if self._mode_uid != uid:
+            # Never carry one file's password over to the next queue entry.
+            self.password_edit.clear()
+            self._mode_uid = uid
+        self.password_row.setVisible(password)
+        self.session.setVisible(not password)
+        self.load_button.setVisible(not password)
+        self.resume_button.setVisible(not password)
         if entry is None:
-            self.detail.setText("No challenge selected")
+            self.detail.setText("No hand-off selected")
+        elif password:
+            self.detail.setText(
+                f"{entry.name}\n{entry.url}\n{entry.reason} · "
+                "enter the file password")
         else:
             state = "Browser opened" if entry.opened else "Browser not opened yet"
             self.detail.setText(
@@ -192,8 +231,10 @@ class CaptchaPanel(QWidget):
 
     def _update_buttons(self) -> None:
         enabled = bool(self.selected_uid())
+        password = self._password_selected()
         self.open_button.setEnabled(enabled)
-        self.resume_button.setEnabled(enabled)
+        self.resume_button.setEnabled(enabled and not password)
+        self.password_button.setEnabled(enabled and password)
         self.skip_button.setEnabled(enabled)
 
     def _open(self) -> None:
@@ -205,10 +246,24 @@ class CaptchaPanel(QWidget):
         uid = self.selected_uid()
         if not uid:
             return
+        if self._password_selected():
+            self.set_message("Enter the file password, not session cookies.",
+                             error=True)
+            return
         if not self.session.toPlainText().strip():
             self.set_message("Paste the session cookies first.", error=True)
             return
         self.resumeRequested.emit(uid, self.session.toPlainText())
+
+    def _submit_password(self) -> None:
+        uid = self.selected_uid()
+        if not uid:
+            return
+        value = self.password_edit.text()
+        if not value.strip():
+            self.set_message("Enter the file password.", error=True)
+            return
+        self.passwordRequested.emit(uid, value)
 
     def _skip(self) -> None:
         uid = self.selected_uid()
