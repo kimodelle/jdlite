@@ -1,0 +1,41 @@
+#!/usr/bin/make -f
+# Debian package recipe for JDLite 1.3.0. Build from a source tree that has
+# this directory copied to debian/, with SOURCE_DATE_EPOCH=1797585198.
+
+export LC_ALL := C
+export TZ := UTC
+SOURCE_DATE_EPOCH ?= 1797585198
+export SOURCE_DATE_EPOCH
+
+VERSION := $(shell dpkg-parsechangelog -SVersion)
+STAGE := $(CURDIR)/debian/jdlite
+DEB := $(CURDIR)/../jdlite_$(VERSION)_all.deb
+
+.PHONY: all build clean binary
+all: build
+
+build:
+	@true
+
+clean:
+	rm -rf $(STAGE) debian/files
+
+binary: build
+	rm -rf $(STAGE)
+	install -d $(STAGE)/usr/lib/jdlite $(STAGE)/usr/bin $(STAGE)/DEBIAN
+	cp -a jdlite $(STAGE)/usr/lib/jdlite/jdlite
+	install -Dm755 packaging/launch.py $(STAGE)/usr/lib/jdlite/launch.py
+	printf '%s\n' '#!/bin/sh' 'exec python3 /usr/lib/jdlite/launch.py "$$@"' > $(STAGE)/usr/bin/jdlite
+	chmod 755 $(STAGE)/usr/bin/jdlite
+	install -Dm644 packaging/org.jdlite.JDLite.desktop \
+		$(STAGE)/usr/share/applications/org.jdlite.JDLite.desktop
+	install -Dm644 assets/jdlite.svg \
+		$(STAGE)/usr/share/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg
+	install -Dm644 README.md $(STAGE)/usr/share/doc/jdlite/README.md
+	install -Dm644 debian/copyright $(STAGE)/usr/share/doc/jdlite/copyright
+	gzip -9nc debian/changelog > $(STAGE)/usr/share/doc/jdlite/changelog.Debian.gz
+	chmod 644 $(STAGE)/usr/share/doc/jdlite/changelog.Debian.gz
+	dpkg-gencontrol -pjdlite -P$(STAGE)
+	find $(STAGE) -exec touch -h -d @$(SOURCE_DATE_EPOCH) {} +
+	dpkg-deb --root-owner-group --uniform-compression -Zxz -z9 \
+		--build $(STAGE) $(DEB)

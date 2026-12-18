@@ -1,0 +1,17 @@
+Source: jdlite
+Section: net
+Priority: optional
+Maintainer: kimodelle <277880656+kimodelle@users.noreply.github.com>
+Build-Depends: dpkg-dev
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/kimodelle/jdlite
+
+Package: jdlite
+Architecture: all
+Depends: python3 (>= 3.10), python3-pyqt6
+Recommends: yt-dlp, ffmpeg, unzip, 7zip, unrar-free, libarchive13 | libarchive13t64
+Description: Native Qt download manager for Linux inspired by JDownloader
+ JDLite is a Qt 6 Widgets download manager with a LinkGrabber, a package
+ based download list, multi-connection resumable HTTP downloads, yt-dlp
+ media support, archive extraction, a scheduler and a tray icon.

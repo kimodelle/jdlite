@@ -1,0 +1,38 @@
+# Artix/Arch package recipe for JDLite 1.3.0.
+# Build with packaging/build-packages.sh, or place jdlite-1.3.0.tar.gz next to
+# this file, export SOURCE_DATE_EPOCH=1797585198 and PACKAGER, then run makepkg.
+pkgname=jdlite
+pkgver=1.3.0
+pkgrel=1
+pkgdesc="Native Qt download manager for Linux inspired by JDownloader"
+arch=('any')
+url="https://github.com/kimodelle/jdlite"
+license=('custom')
+depends=('python' 'python-pyqt6')
+optdepends=(
+  'yt-dlp: media site downloads'
+  'ffmpeg: merging video and audio streams'
+  'unrar: solid and split RAR archives'
+  '7zip: 7z extraction'
+  'unzip: ZIP extraction'
+  'libarchive: built-in archive fallback'
+)
+source=("jdlite-$pkgver.tar.gz")
+sha256sums=('b4fc0d54984e5072de789971c4955bc45bf027570d202389b962b87e90a893b5')
+
+package() {
+  install -d "$pkgdir/usr/lib/jdlite" "$pkgdir/usr/bin"
+  cp -a "$srcdir/$pkgname-$pkgver/jdlite" "$pkgdir/usr/lib/jdlite/"
+  install -m755 "$srcdir/$pkgname-$pkgver/packaging/launch.py" \
+    "$pkgdir/usr/lib/jdlite/launch.py"
+  install -Dm755 /dev/stdin "$pkgdir/usr/bin/jdlite" <<'WRAPPER'
+#!/bin/sh
+exec python3 /usr/lib/jdlite/launch.py "$@"
+WRAPPER
+  install -Dm644 "$srcdir/$pkgname-$pkgver/packaging/org.jdlite.JDLite.desktop" \
+    "$pkgdir/usr/share/applications/org.jdlite.JDLite.desktop"
+  install -Dm644 "$srcdir/$pkgname-$pkgver/assets/jdlite.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg"
+  install -Dm644 "$srcdir/$pkgname-$pkgver/README.md" \
+    "$pkgdir/usr/share/doc/jdlite/README.md"
+}

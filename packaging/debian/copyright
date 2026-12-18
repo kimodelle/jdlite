@@ -1,0 +1,8 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: JDLite
+Source: https://github.com/kimodelle/jdlite
+
+Files: *
+Copyright: 2026 kimodelle
+License: unspecified
+ No license file is included in the upstream source tree.
