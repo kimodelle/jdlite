@@ -1068,7 +1068,6 @@ class ResumeMetaTest(unittest.TestCase):
             job.request_stop(pause=False)
             thread.join(timeout=10)
 
-
     def test_meta_write_failure_removes_its_temp_file(self):
         from unittest import mock
 
@@ -1098,6 +1097,7 @@ class ResumeMetaTest(unittest.TestCase):
             self.assertFalse(Path(str(dest) + ".part").exists())
             self.assertFalse(Path(str(dest) + ".part.json").exists())
             self.assertFalse(stale.exists())
+
 
 class ResumeIntegrityTest(unittest.TestCase):
     """A stored segment map must never turn a damaged part into a "success"."""
@@ -1531,6 +1531,105 @@ with open(output, "wb") as handle:
                                      "the yt-dlp sibling partial was left behind")
                 finally:
                     manager.shutdown()
+
+    def test_scheduler_honors_global_limit_and_per_host_limit(self):
+        from unittest.mock import patch
+        from jdlite.accounts import AccountStore
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        class DummyJob:
+            def request_stop(self, pause=False):
+                pass
+
+            def request_cancel(self):
+                pass
+
+        def started_count(max_concurrent: int, max_per_host: int,
+                          hosts: list[str]) -> int:
+            with tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(DownloadManager, "_store_path",
+                                 return_value=Path(tmp) / "downloads.json"):
+                settings = Settings(download_dir=tmp)
+                settings.max_concurrent = max_concurrent
+                settings.max_per_host = max_per_host
+                manager = DownloadManager(
+                    settings, AccountStore(Path(tmp) / "accounts.json"),
+                    StatsTracker())
+                try:
+                    package = manager.add_package("Pkg")
+                    for index, host in enumerate(hosts):
+                        manager.add_link(
+                            package,
+                            url=f"https://{host}.example/file{index}.bin",
+                            name=f"file{index}.bin")
+                    started: list[str] = []
+
+                    def fake_start(_package, link):
+                        link.state = State.ACTIVE
+                        manager._jobs[link.uid] = DummyJob()
+                        started.append(link.uid)
+
+                    with patch.object(manager, "_start_link", side_effect=fake_start):
+                        manager._schedule()
+                    return len(started)
+                finally:
+                    manager._jobs.clear()
+                    manager.shutdown()
+
+        hosts = ["one", "two", "three", "four", "five"]
+        self.assertEqual(started_count(4, 1, hosts), 4,
+                         "a low per-host limit must not cap the global limit")
+        self.assertEqual(started_count(2, 5, hosts), 2,
+                         "a high per-host limit must not exceed max_concurrent")
+        self.assertEqual(started_count(4, 2, ["same"] * 5), 2,
+                         "one host must still respect max_per_host")
+
+    def test_ytdlp_job_gets_a_snapshot_of_reserved_paths(self):
+        from unittest.mock import patch
+        from jdlite.accounts import AccountStore
+        from jdlite.engines import JobError
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        class FakeJob:
+            def __init__(self, url, options, **_kwargs):
+                self.url = url
+                self.options = options
+
+            def run(self):
+                raise JobError("options snapshot only")
+
+            def request_stop(self, pause=False):
+                pass
+
+            def request_cancel(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(DownloadManager, "_store_path",
+                             return_value=Path(tmp) / "downloads.json"):
+            settings = Settings(download_dir=tmp)
+            manager = DownloadManager(
+                settings, AccountStore(Path(tmp) / "accounts.json"),
+                StatsTracker())
+            try:
+                package = manager.add_package("Media")
+                link = manager.add_link(
+                    package, url="https://example.com/watch", name="movie.mp4",
+                    engine="ytdlp")
+                with patch("jdlite.manager.YtdlpJob", FakeJob):
+                    manager._schedule()
+                    job = manager._jobs[link.uid]
+                    reserved = job.options.reserved_paths
+                    self.assertIsInstance(reserved, frozenset)
+                    self.assertIn(link.path, reserved)
+                    later = str(Path(tmp) / "later.bin")
+                    manager._taken_paths.add(later)
+                    self.assertNotIn(later, reserved,
+                                     "worker threads must not see later queue changes")
+            finally:
+                manager.shutdown()
 
     def test_existing_same_size_file_is_unverified_until_started(self):
         from jdlite.accounts import AccountStore

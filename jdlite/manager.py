@@ -2246,7 +2246,7 @@ class DownloadManager(QObject):
             ytdlp_path=self.settings.ytdlp_path,
             cookies_browser=self.settings.ytdlp_cookies_browser,
             cookie_entries=cookie_entries,
-            reserved_paths=self._taken_paths,
+            reserved_paths=frozenset(self._taken_paths),
             username=account.username if account else "",
             password=account.password if account else "",
             link_password=self._link_passwords.get(link.uid, ""),

@@ -173,7 +173,7 @@ def sanitize_filename(name: str, fallback: str = "download") -> str:
     return name or fallback
 
 
-def unique_path(path: Path, taken: set[str] | None = None) -> Path:
+def unique_path(path: Path, taken: set[str] | frozenset[str] | None = None) -> Path:
     """Return ``path`` or ``name (1).ext`` … avoiding disk entries and ``taken``."""
     taken = taken if taken is not None else set()
     candidate = path
@@ -210,8 +210,8 @@ def media_sibling_paths(dest: Path) -> list[Path]:
     return matches
 
 
-def unique_media_path(dest: Path, taken: set[str] | None = None, *,
-                      ignore: str = "") -> Path:
+def unique_media_path(dest: Path, taken: set[str] | frozenset[str] | None = None,
+                      *, ignore: str = "") -> Path:
     """A destination that cannot reuse an old yt-dlp output or a reserved path.
 
     An extensionless candidate is written with ``name.%(ext)s``, so an existing

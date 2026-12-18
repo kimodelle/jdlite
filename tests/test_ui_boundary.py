@@ -340,6 +340,10 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                               archive=True) as (window, manager):
                 manager.settings.extract_delete_archive = True
                 manager.settings.chunks_per_file = 1
+                # One volume at a time makes both waiting phases observable;
+                # three fast loopback volumes could otherwise finish in one
+                # tick and skip the "(2 parts not finished yet)" render.
+                manager.settings.max_per_host = 1
                 notes: list[tuple[str, str]] = []
                 manager.notification.connect(
                     lambda title, message: notes.append((title, message)))

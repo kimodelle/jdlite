@@ -99,7 +99,8 @@ class JobOptions:
     #: (one MP4 for video), ``auto`` keeps whatever the source merges into.
     container: str = ""
     #: Paths already promised to other queued links (yt-dlp output naming).
-    reserved_paths: set[str] = field(default_factory=set)
+    #: A snapshot, so worker threads never iterate the manager's live set.
+    reserved_paths: frozenset[str] = field(default_factory=frozenset)
 
 
 class JobBase:
