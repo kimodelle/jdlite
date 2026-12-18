@@ -1271,6 +1271,7 @@ class MainWindow(QMainWindow):
                 setattr(self.settings, key, value)
         save_settings(self.settings)
         self.manager.apply_speed_limit()
+        self.manager.sync_download_dir()
         self._apply_settings_to_ui()
         if getattr(dialog.updated, "reset_layout_requested", False):
             self._reset_layout()

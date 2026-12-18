@@ -33,7 +33,8 @@ from .packagizer import prepare_package
 from .plugins import host_label
 from .stats import StatsTracker
 from .store import read_json, write_json
-from .ytdlp_artifacts import DIRECT_PARTIAL_SUFFIXES, download_artifacts
+from .ytdlp_artifacts import (DIRECT_PARTIAL_SUFFIXES, download_artifacts,
+                              partial_sidecar_targets)
 
 log = logging.getLogger(__name__)
 
@@ -428,6 +429,10 @@ class DownloadManager(QObject):
         self._notified_failures: set[str] = set()
         self._closing = False
         self._destination_scope_at = self._destination_scope()
+        #: Links skipped by a folder change while their job was still active.
+        self._deferred_retarget: set[str] = set()
+        #: Scope that the deferred links still use, kept in saves until settled.
+        self._deferred_scope: tuple[str, bool] | None = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
@@ -578,7 +583,7 @@ class DownloadManager(QObject):
 
     def save(self) -> None:
         self._remember_current_roots()
-        persisted_scope = self._destination_scope_at
+        persisted_scope = self._deferred_scope or self._destination_scope_at
         payload = {"version": 1, "saved": time.time(),
                    "download_dir": persisted_scope[0],
                    "folder_per_package": persisted_scope[1],
@@ -921,6 +926,7 @@ class DownloadManager(QObject):
                  host: str = "", engine: str = "http", comment: str = "", referer: str = "",
                  meta: dict | None = None, priority: int = 0,
                  skip_duplicates: bool = True) -> Link | None:
+        self.sync_download_dir()
         if skip_duplicates and url in self.urls_in_queue():
             return None
         if engine == "file":
@@ -1155,9 +1161,9 @@ class DownloadManager(QObject):
     def _current_download_roots(self) -> list[str]:
         """Download folders currently in use by settings and packages."""
         values: list[str] = []
-        scope = self._destination_scope_at
-        if scope and scope[0]:
-            values.append(scope[0])
+        for scope in (self._deferred_scope, self._destination_scope_at):
+            if scope and scope[0]:
+                values.append(scope[0])
         configured = str(self.settings.download_dir or "").strip()
         if configured:
             values.append(configured)
@@ -1197,8 +1203,31 @@ class DownloadManager(QObject):
         return (str(Path(self.settings.download_dir).expanduser()),
                 bool(self.settings.folder_per_package))
 
+    @staticmethod
+    def _package_follows_download_dir(package: Package) -> bool:
+        """True when the package folder is relative to the download folder."""
+        folder = (package.folder or "").strip()
+        if not folder:
+            return True
+        try:
+            return not Path(folder).expanduser().is_absolute()
+        except (OSError, RuntimeError, ValueError):
+            return True
+
+    #: States whose partial data has not been published yet.  Finished files
+    #: stay where they are; active jobs keep their open partial file.
+    RETARGET_STATES = (State.QUEUED, State.PAUSED, State.FAILED, State.CHALLENGE,
+                       State.UNVERIFIED, State.OFFLINE)
+
     def sync_download_dir(self) -> bool:
-        """Remember the old and new download roots after a settings change."""
+        """Retarget unfinished downloads after the download folder changes.
+
+        Temporary files live beside the final destination.  When the download
+        folder (or the per-package-folder choice) changes, pending links that
+        follow it get a new destination under the new folder and any existing
+        partial files move with them.  Absolute per-package folders, active
+        jobs and finished downloads keep their paths.
+        """
         scope = self._destination_scope()
         if scope == self._destination_scope_at:
             return False
@@ -1209,11 +1238,140 @@ class DownloadManager(QObject):
         if scope and scope[0]:
             self._remember_root(scope[0])
         self._dirty = True
+        retargeted = 0
+        deferred: set[str] = set()
+        for package in list(self.packages):
+            if not self._package_follows_download_dir(package):
+                continue
+            for link in list(package.links):
+                if link.uid in self._jobs or link.state == State.ACTIVE:
+                    # An active job keeps its open partial file; move it when
+                    # the job ends (pause, failure or next tick after finish).
+                    if link.state in self.RETARGET_STATES or link.state == State.ACTIVE:
+                        deferred.add(link.uid)
+                    continue
+                if link.state not in self.RETARGET_STATES:
+                    continue
+                ok, moved = self._retarget_link(package, link)
+                if not ok:
+                    deferred.add(link.uid)
+                elif moved:
+                    retargeted += 1
+        if deferred:
+            self._deferred_retarget = deferred
+            self._deferred_scope = previous_scope
+        else:
+            self._deferred_retarget.clear()
+            self._deferred_scope = None
         self.save()
+        self._report_retargets(retargeted)
+        return retargeted > 0
+
+    def _retarget_link(self, package: Package, link: Link) -> tuple[bool, bool]:
+        """Move one unfinished link (and its temp files) to its new folder.
+
+        Returns ``(ok, moved)``: ``ok`` is False when partial files could not
+        be moved and the link must stay on its old destination for a retry.
+        """
+        old_path = link.path
+        if old_path:
+            self._taken_paths.discard(old_path)
+        target = self._dest_for(package, link.name, link.engine)
+        if old_path and str(target) == old_path:
+            self._taken_paths.add(old_path)
+            return True, False
+        if old_path and not self._move_partials(old_path, target, link.engine):
+            self._taken_paths.add(old_path)
+            return False, False
+        link.path = str(target)
+        self._taken_paths.add(link.path)
+        self.linkUpdated.emit(link.uid)
+        self.packageUpdated.emit(package.uid)
+        return True, True
+
+    def _report_retargets(self, retargeted: int) -> None:
+        if not retargeted:
+            return
+        if self._batch == 0:
+            self.structureChanged.emit()
+        self.logMessage.emit(
+            "info",
+            f"Download folder changed; {retargeted} pending download(s) now use "
+            f"{Path(self.settings.download_dir).expanduser()}",
+        )
+
+    def _retry_deferred_retargets(self) -> None:
+        """Retarget links that were active when the download folder changed."""
+        if not self._deferred_retarget:
+            return
+        retargeted = 0
+        for uid in list(self._deferred_retarget):
+            found = self._index.get(uid)
+            if found is None:
+                self._deferred_retarget.discard(uid)
+                continue
+            package, link = found
+            if link.state in (State.FINISHED, State.SKIPPED, State.EXTRACTING):
+                self._deferred_retarget.discard(uid)
+                continue
+            if link.uid in self._jobs or link.state not in self.RETARGET_STATES:
+                continue
+            if not self._package_follows_download_dir(package):
+                self._deferred_retarget.discard(uid)
+                continue
+            ok, moved = self._retarget_link(package, link)
+            if not ok:
+                # A stale file or permission error blocks the move; retry on
+                # later ticks instead of silently stranding the temp data.
+                continue
+            self._deferred_retarget.discard(uid)
+            if moved:
+                retargeted += 1
+        if retargeted or not self._deferred_retarget:
+            if not self._deferred_retarget:
+                self._deferred_scope = None
+            self._dirty = True
+            self.save()
+            self._report_retargets(retargeted)
+
+    @staticmethod
+    def _move_partials(old_path: str, new_path: Path, engine: str) -> bool:
+        """Move a link's partial files beside its new destination.
+
+        Returns False (leaving the old destination in place) when a file
+        cannot be moved, so resume data is never split across folders.
+        """
+        pairs = partial_sidecar_targets(old_path, str(new_path), engine)
+        if not pairs:
+            return True
+        moved: list[tuple[Path, Path]] = []
+        try:
+            new_path.parent.mkdir(parents=True, exist_ok=True)
+            for source, target in pairs:
+                if target.exists():
+                    raise OSError(f"partial file already exists: {target}")
+                try:
+                    shutil.move(str(source), str(target))
+                except OSError:
+                    if target.exists() and source.exists():
+                        try:
+                            target.unlink()
+                        except OSError:
+                            pass
+                    raise
+                moved.append((source, target))
+        except OSError:
+            for source, target in reversed(moved):
+                try:
+                    shutil.move(str(target), str(source))
+                except OSError:
+                    pass
+            return False
         return True
 
     # ------------------------------------------------------------------ control
     def start_all(self) -> None:
+        self.sync_download_dir()
         self._running = True
         self._dirty = True
         changed = False
@@ -1273,6 +1431,7 @@ class DownloadManager(QObject):
         self.logMessage.emit("info", "Downloads stopped")
 
     def start_links(self, uids: list[str]) -> None:
+        self.sync_download_dir()
         self._running = True
         self._dirty = True
         for uid in uids:
@@ -1337,6 +1496,7 @@ class DownloadManager(QObject):
         self._settle_results()
 
     def force_start(self, uids: list[str]) -> None:
+        self.sync_download_dir()
         self._running = True
         self._dirty = True
         for uid in uids:
@@ -1417,6 +1577,9 @@ class DownloadManager(QObject):
                 affected_sets.append((Path(link.path).parent, key))
             self._link_cookies.pop(uid, None)
             self._link_passwords.pop(uid, None)
+            self._deferred_retarget.discard(uid)
+            if not self._deferred_retarget:
+                self._deferred_scope = None
             challenge_removed = (self._challenges.pop(uid, None) is not None
                                  or challenge_removed)
             job = self._jobs.pop(uid, None)
@@ -1734,6 +1897,8 @@ class DownloadManager(QObject):
         self._drain_events()
         self._process_pending_deletions()
         if not self._closing:
+            self.sync_download_dir()
+            self._retry_deferred_retargets()
             self._schedule()
         now = time.monotonic()
         if self._pending_extraction and not self._closing:
