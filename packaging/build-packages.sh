@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Build JDLite 1.3.0 packages for Artix, Debian and Red Hat.
-# The source archive comes from tag v1.3.0. Output goes to dist/ by default.
+# The source archive comes from tag v1.3.0. Output goes to dist/ by default;
+# pass another output directory as the first argument.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/.." && pwd)
-version=1.3.0
+# shellcheck source=common.sh
+. "$here/common.sh"
+
+version=$PACKAGE_VERSION
 source_ref="v$version"
-source_sha256="b4fc0d54984e5072de789971c4955bc45bf027570d202389b962b87e90a893b5"
-source_date_epoch=1797585198
-packager='kimodelle <277880656+kimodelle@users.noreply.github.com>'
-out_dir=${1:-"$repo/dist"}
+source_date_epoch=$SOURCE_DATE_EPOCH
+packager=$PACKAGER
+out_arg=${1:-"$repo/dist"}
 # A fixed path keeps makepkg's .BUILDINFO identical across rebuilds.
 work_dir="/tmp/jdlite-package-build-$version"
 
@@ -20,19 +23,50 @@ export SOURCE_DATE_EPOCH="$source_date_epoch"
 export PACKAGER="$packager"
 umask 022
 
-for tool in git gzip sha256sum python3 makepkg dpkg-buildpackage dpkg-deb rpmbuild; do
+for tool in git gzip sha256sum tar bsdtar make makepkg dpkg-buildpackage \
+  dpkg-deb dpkg-gencontrol dpkg-parsechangelog rpmbuild; do
   command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
 
-rm -rf "$work_dir"
-mkdir -p "$work_dir" "$out_dir"
-trap 'rm -rf "$work_dir"' EXIT
+# Keep version, epoch and source checksum in sync with the native recipes.
+check_line() {
+  grep -Eq -- "$2" "$1" || {
+    echo "Recipe metadata mismatch in $1: expected $2" >&2
+    exit 1
+  }
+}
+check_line "$here/artix/PKGBUILD" "^pkgver=$version$"
+check_line "$here/artix/PKGBUILD" "sha256sums=\('$SOURCE_SHA256'\)$"
+check_line "$here/debian/changelog" "^jdlite \($version\) "
+check_line "$here/debian/rules" "^SOURCE_DATE_EPOCH \?= $source_date_epoch$"
+check_line "$here/redhat/jdlite.spec" "^Version:[[:space:]]+$version$"
+check_line "$here/redhat/jdlite.spec" "^%global source_date_epoch $source_date_epoch$"
+
+if ! git -C "$repo" rev-parse -q --verify "refs/tags/$source_ref^{commit}" >/dev/null; then
+  echo "Missing git tag $source_ref. Fetch tags with: git fetch --tags" >&2
+  exit 1
+fi
+
+mkdir -p -- "$out_arg"
+out_dir=$(cd -- "$out_arg" && pwd -P)
+
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"/tmp/jdlite-package-build-$version.lock"
+  flock -n 9 || { echo "Another JDLite package build is already running." >&2; exit 1; }
+fi
+if [[ -L "$work_dir" || ( -e "$work_dir" && ! -O "$work_dir" ) ]]; then
+  echo "Refusing unsafe work directory: $work_dir" >&2
+  exit 1
+fi
+rm -rf -- "$work_dir"
+mkdir -p -- "$work_dir"
+trap 'rm -rf -- "$work_dir"' EXIT
 
 echo "==> Creating source archive from $source_ref"
 git -C "$repo" archive --format=tar --prefix="jdlite-$version/" "$source_ref" |
   gzip -n -9 > "$work_dir/jdlite-$version.tar.gz"
 actual_sha256=$(sha256sum "$work_dir/jdlite-$version.tar.gz" | cut -d' ' -f1)
-if [[ "$actual_sha256" != "$source_sha256" ]]; then
+if [[ "$actual_sha256" != "$SOURCE_SHA256" ]]; then
   echo "Source archive checksum mismatch: $actual_sha256" >&2
   exit 1
 fi
@@ -64,8 +98,11 @@ rpm_top="$work_dir/rpmbuild"
 mkdir -p "$rpm_top/BUILD" "$rpm_top/RPMS" "$rpm_top/SOURCES" "$rpm_top/SPECS" "$rpm_top/SRPMS"
 cp "$work_dir/jdlite-$version.tar.gz" "$rpm_top/SOURCES/"
 cp "$here/redhat/jdlite.spec" "$rpm_top/SPECS/jdlite.spec"
-rpmbuild --define "_topdir $rpm_top" --define 'debug_package %{nil}' \
-  -bb "$rpm_top/SPECS/jdlite.spec" >/dev/null
+if ! rpmbuild --define "_topdir $rpm_top" --define 'debug_package %{nil}' \
+  -bb "$rpm_top/SPECS/jdlite.spec" >"$work_dir/rpmbuild.log" 2>&1; then
+  cat "$work_dir/rpmbuild.log" >&2
+  exit 1
+fi
 cp "$rpm_top/RPMS/noarch/jdlite-$version-1.noarch.rpm" "$out_dir/"
 rpm_pkg="jdlite-$version-1.noarch.rpm"
 
