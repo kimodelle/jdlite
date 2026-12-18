@@ -1,6 +1,7 @@
 """LinkCrawler rules: validation, UI reachability and real HTTP downloads."""
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -17,14 +18,26 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent, QTimer  # noqa: E402
 from PyQt6.QtGui import QAction  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox  # noqa: E402
+from PyQt6.QtWidgets import (  # noqa: E402
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QMessageBox,
+    QPushButton,
+)
 
 from jdlite.accounts import AccountStore  # noqa: E402
 from jdlite.config import Settings  # noqa: E402
 from jdlite.crawler_rules import (  # noqa: E402
+    MAX_NAME,
+    MAX_PATTERN,
+    MAX_REPLACE,
     MAX_RULES,
     CrawlerRule,
     CrawlerRules,
+    RuleFileError,
+    export_rules_json,
+    import_rules_json,
     parse_headers,
 )
 from jdlite.engine_ytdlp import _base_command  # noqa: E402
@@ -113,6 +126,12 @@ class CrawlerRuleTest(unittest.TestCase):
             "headers": {"X-Bad": "1"},
         }])
         self.assertEqual(bad_template.rules, [])
+
+    def test_missing_named_group_is_a_validation_error(self):
+        rule = CrawlerRule(pattern=r"(?P<name>x)", replace=r"\g<missing>",
+                           headers={"X-Ok": "1"})
+        self.assertIn("replacement is not valid", rule.error())
+        self.assertEqual(CrawlerRules([rule]).rules, [])
 
     def test_header_validation_blocks_injection(self):
         headers, error = parse_headers("X-One: 1\n\n# comment\nX-Two: two")
@@ -216,6 +235,248 @@ class CrawlerRuleTest(unittest.TestCase):
             self.assertEqual(len(dialog.rules()), 1)
         finally:
             dialog.deleteLater()
+
+    def test_rule_file_roundtrip_and_validation(self):
+        rules = [
+            CrawlerRule(name="Takefile", pattern=r"takefile\.link/",
+                        headers={"X-Key": "secret"}),
+            CrawlerRule(enabled=False, name="Mirror", pattern=r"/old/",
+                        replace="/new/"),
+        ]
+        payload = export_rules_json(rules)
+        data = json.loads(payload)
+        self.assertEqual(data["format"], "jdlite-linkcrawler-rules")
+        self.assertEqual(data["version"], 1)
+        imported = import_rules_json(payload)
+        self.assertEqual(imported.rules, rules)
+        self.assertEqual(imported.problems, [])
+        self.assertEqual(imported.over_limit, 0)
+
+        plain = import_rules_json(json.dumps([
+            rules[0].to_dict(),
+            "not a rule",
+            {"name": "bad regex", "pattern": "[", "headers": {"X": "1"}},
+            {"name": "bad header", "pattern": "example",
+             "headers": {"Bad Name": "x"}},
+            {"name": "text headers", "pattern": "example",
+             "headers": "X-One: 1\nX-Two: two"},
+            {"name": "bad header type", "pattern": "example",
+             "replace": "/new/", "headers": ["X-One: 1"]},
+        ]))
+        self.assertEqual([rule.name for rule in plain.rules],
+                         ["Takefile", "text headers"])
+        self.assertEqual(plain.rules[1].headers, {"X-One": "1", "X-Two": "two"})
+        self.assertEqual(len(plain.problems), 4)
+        self.assertIn("not a rule object", plain.problems[0])
+        self.assertIn("not valid", plain.problems[1])
+        self.assertIn("valid header name", plain.problems[2])
+        self.assertIn("Headers must be", plain.problems[3])
+
+        many = import_rules_json(json.dumps([
+            {"name": f"Rule {i}", "pattern": "example", "headers": {"X": "1"}}
+            for i in range(MAX_RULES + 2)
+        ]))
+        self.assertEqual(len(many.rules), MAX_RULES)
+        self.assertEqual(many.over_limit, 2)
+
+        boundary = CrawlerRule(name="n" * MAX_NAME, pattern="p" * MAX_PATTERN,
+                               replace="r" * MAX_REPLACE)
+        exact = import_rules_json(export_rules_json([boundary]))
+        self.assertEqual(exact.rules, [boundary])
+        self.assertIn("too long", CrawlerRule(
+            name="n" * (MAX_NAME + 1), pattern="example",
+            headers={"X": "1"}).error())
+        self.assertIn("too long", CrawlerRule(
+            pattern="p" * (MAX_PATTERN + 1), headers={"X": "1"}).error())
+        self.assertIn("too long", CrawlerRule(
+            pattern="example", replace="r" * (MAX_REPLACE + 1)).error())
+        overlong = import_rules_json(json.dumps([
+            {"name": "n" * (MAX_NAME + 1), "pattern": "example",
+             "headers": {"X": "1"}},
+            {"name": "long pattern", "pattern": "p" * (MAX_PATTERN + 1),
+             "headers": {"X": "1"}},
+            {"name": "long replace", "pattern": "example",
+             "replace": "r" * (MAX_REPLACE + 1)},
+        ]))
+        self.assertEqual(overlong.rules, [])
+        self.assertEqual(len(overlong.problems), 3)
+        self.assertTrue(all("too long" in problem for problem in overlong.problems))
+
+        for bad in (
+                "not json", "{}", '{"format": "other", "rules": []}',
+                '{"version": 99, "rules": []}',
+                '{"version": true, "rules": []}',
+                '{"rules": "no"}'):
+            with self.assertRaises(RuleFileError):
+                import_rules_json(bad)
+
+    def test_each_rule_has_configure_button_and_enabled_toggle(self):
+        app = QApplication.instance() or QApplication([])
+        dialog = CrawlerRulesDialog([
+            CrawlerRule(name="First", pattern="one", headers={"X-One": "1"}).to_dict(),
+            CrawlerRule(name="Second", pattern="two", replace="/new/").to_dict(),
+        ])
+        try:
+            self.assertEqual(dialog.table.columnCount(), 6)
+            self.assertEqual(dialog.table.horizontalHeaderItem(5).text(), "Settings")
+            for row in range(2):
+                button = dialog.table.cellWidget(row, 5)
+                self.assertIsInstance(button, QPushButton)
+                self.assertEqual(button.text(), "Configure…")
+            self.assertEqual(dialog.summary_label.text(), "2 website rules · 2 enabled")
+
+            first_check = dialog.table.cellWidget(0, 0).findChild(QCheckBox)
+            self.assertIsNotNone(first_check)
+            self.assertTrue(first_check.isChecked())
+            first_check.setChecked(False)
+            self.assertFalse(dialog.rules()[0]["enabled"])
+            self.assertEqual(dialog.summary_label.text(), "2 website rules · 1 enabled")
+            self.assertEqual(dialog.table.item(0, 4).text(), "X-One")
+
+            replacement = CrawlerRule(name="Second updated", pattern="two",
+                                      replace="/changed/")
+            with mock.patch(
+                    "jdlite.ui.crawler_rules_dialog.CrawlerRuleEditDialog") as editor:
+                editor.return_value.exec.return_value = QDialog.DialogCode.Accepted
+                editor.return_value.rule.return_value = replacement
+                dialog.table.cellWidget(1, 5).click()
+            editor.assert_called_once()
+            self.assertEqual(editor.call_args.args[0].name, "Second")
+            self.assertEqual(dialog.rules()[1]["name"], "Second updated")
+            self.assertEqual(dialog._selected_index(), 1)
+
+            dialog.table.selectRow(1)
+            with mock.patch(
+                    "jdlite.ui.crawler_rules_dialog.CrawlerRuleEditDialog") as editor:
+                editor.return_value.exec.return_value = QDialog.DialogCode.Rejected
+                dialog.edit_selected()
+            editor.assert_called_once()
+            self.assertEqual(dialog.rules()[1]["name"], "Second updated")
+        finally:
+            dialog.deleteLater()
+
+    def test_rule_import_and_export_buttons_use_json_files(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            source = tmp_path / "site-rules.json"
+            source.write_text(export_rules_json([
+                CrawlerRule(name="Imported", pattern="example",
+                            headers={"X-Key": "secret"}),
+                CrawlerRule(enabled=False, name="Disabled", pattern="other/",
+                            replace="/new/"),
+            ]), encoding="utf-8")
+            dialog = CrawlerRulesDialog([CrawlerRule(
+                name="Local", pattern="local", replace="/v2/").to_dict()])
+            try:
+                with mock.patch(
+                        "jdlite.ui.crawler_rules_dialog.QFileDialog.getOpenFileName",
+                        return_value=(str(source), "")):
+                    dialog.import_rules()
+                self.assertEqual([rule["name"] for rule in dialog.rules()],
+                                 ["Local", "Imported", "Disabled"])
+                self.assertFalse(dialog.rules()[2]["enabled"])
+                self.assertEqual(dialog.table.rowCount(), 3)
+                self.assertEqual(dialog._selected_index(), 1)
+                self.assertIn("Imported 2 rules", dialog.status_label.text())
+                self.assertFalse(dialog.status_label.isHidden())
+
+                target = tmp_path / "exported-rules"
+                with mock.patch(
+                        "jdlite.ui.crawler_rules_dialog.QFileDialog.getSaveFileName",
+                        return_value=(str(target), "")):
+                    dialog.export_rules()
+                exported = target.with_suffix(".json")
+                self.assertTrue(exported.exists())
+                self.assertEqual(exported.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(list(tmp_path.glob(".*.tmp")), [])
+                loaded = import_rules_json(exported.read_text(encoding="utf-8"))
+                self.assertEqual(len(loaded.rules), 3)
+                self.assertEqual(loaded.rules[1].headers, {"X-Key": "secret"})
+                self.assertIn("Exported 3 rules", dialog.status_label.text())
+                self.assertEqual(dialog.status_label.toolTip(), str(exported))
+
+                before = exported.read_text(encoding="utf-8")
+                with mock.patch("jdlite.crawler_rules.os.replace",
+                                side_effect=OSError("disk full")), \
+                     mock.patch(
+                        "jdlite.ui.crawler_rules_dialog.QMessageBox.warning") as warning, \
+                     mock.patch(
+                        "jdlite.ui.crawler_rules_dialog.QFileDialog.getSaveFileName",
+                        return_value=(str(exported), "")):
+                    dialog.export_rules()
+                warning.assert_called_once()
+                self.assertEqual(exported.read_text(encoding="utf-8"), before)
+                self.assertEqual(list(tmp_path.glob(".*.tmp")), [])
+            finally:
+                dialog.deleteLater()
+
+    def test_import_reports_problems_and_respects_the_rule_limit(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mixed = tmp_path / "mixed.json"
+            mixed.write_text(json.dumps([
+                {"name": "Good", "pattern": "good", "headers": {"X": "1"}},
+                {"name": "Bad", "pattern": "["},
+                "not an object",
+            ]), encoding="utf-8")
+            dialog = CrawlerRulesDialog([])
+            try:
+                with mock.patch(
+                        "jdlite.ui.crawler_rules_dialog.QFileDialog.getOpenFileName",
+                        return_value=(str(mixed), "")), \
+                     mock.patch(
+                        "jdlite.ui.crawler_rules_dialog.QMessageBox.warning") as warning:
+                    dialog.import_rules()
+                warning.assert_called_once()
+                message = warning.call_args.args[2]
+                self.assertIn("Skipped 2 invalid entries", message)
+                self.assertEqual([rule["name"] for rule in dialog.rules()], ["Good"])
+                self.assertEqual(dialog.status_label.text(),
+                                 f"Imported 1 rule from {mixed.name}.")
+
+                two = tmp_path / "two.json"
+                two.write_text(export_rules_json([
+                    CrawlerRule(name="Extra one", pattern="one", headers={"X": "1"}),
+                    CrawlerRule(name="Extra two", pattern="two", headers={"X": "2"}),
+                ]), encoding="utf-8")
+                nearly_full = CrawlerRulesDialog([
+                    CrawlerRule(name=f"Rule {i}", pattern="example",
+                                headers={"X": "1"}).to_dict()
+                    for i in range(MAX_RULES - 1)
+                ])
+                try:
+                    with mock.patch(
+                            "jdlite.ui.crawler_rules_dialog.QFileDialog.getOpenFileName",
+                            return_value=(str(two), "")), \
+                         mock.patch(
+                            "jdlite.ui.crawler_rules_dialog.QMessageBox.warning") as warning:
+                        nearly_full.import_rules()
+                    warning.assert_called_once()
+                    self.assertIn("1 rule could not be imported",
+                                  warning.call_args.args[2])
+                    self.assertEqual(len(nearly_full.rules()), MAX_RULES)
+                    self.assertEqual(nearly_full.rules()[-1]["name"], "Extra one")
+                    self.assertEqual(nearly_full.summary_label.text(),
+                                     f"{MAX_RULES} website rules · {MAX_RULES} enabled")
+                finally:
+                    nearly_full.deleteLater()
+
+                empty = CrawlerRulesDialog([])
+                try:
+                    self.assertFalse(empty.empty_label.isHidden())
+                    with mock.patch(
+                            "jdlite.ui.crawler_rules_dialog.QFileDialog.getSaveFileName") as save, \
+                         mock.patch(
+                            "jdlite.ui.crawler_rules_dialog.QMessageBox.information") as info:
+                        empty.export_rules()
+                    info.assert_called_once()
+                    save.assert_not_called()
+                finally:
+                    empty.deleteLater()
+            finally:
+                dialog.deleteLater()
 
 
 class CrawlerRuleHttpTest(unittest.TestCase):

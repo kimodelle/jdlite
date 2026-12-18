@@ -9,9 +9,13 @@ download job.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
@@ -19,14 +23,22 @@ log = logging.getLogger(__name__)
 
 MAX_RULES = 100
 MAX_HEADERS = 32
+MAX_NAME = 120
 MAX_PATTERN = 2000
 MAX_REPLACE = 2000
 MAX_HEADER_VALUE = 4096
+RULES_FILE_FORMAT = "jdlite-linkcrawler-rules"
+RULES_FILE_VERSION = 1
+MAX_RULE_FILE_BYTES = 1_000_000
 
 _ABSOLUTE_REPLACEMENT_RE = re.compile(r"^https?://", re.IGNORECASE)
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 #: Header values must stay on one line; a newline would split the request.
 _UNSAFE_HEADER_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class RuleFileError(ValueError):
+    """The selected file is not a readable LinkCrawler rule pack."""
 
 
 def header_error(headers: dict[str, str]) -> str:
@@ -92,7 +104,7 @@ class CrawlerRule:
             headers = {}
         return cls(
             enabled=bool(data.get("enabled", True)),
-            name=str(data.get("name") or "Rule")[:120],
+            name=str(data.get("name") or "Rule")[:MAX_NAME],
             pattern=str(data.get("pattern") or "")[:MAX_PATTERN],
             replace=str(data.get("replace") or "")[:MAX_REPLACE],
             headers=headers,
@@ -112,18 +124,27 @@ class CrawlerRule:
 
     def error(self) -> str:
         """Why this rule cannot run, or an empty string."""
+        if len(self.name) > MAX_NAME:
+            return (f"The website or rule name is too long "
+                    f"(maximum {MAX_NAME} characters).")
         if not self.pattern.strip():
             return "A URL pattern is required."
+        if len(self.pattern) > MAX_PATTERN:
+            return (f"The URL pattern is too long "
+                    f"(maximum {MAX_PATTERN} characters).")
         try:
             compiled = re.compile(self.pattern)
         except re.error as exc:
             return f"The URL pattern is not valid: {exc}"
         if self.replace:
+            if len(self.replace) > MAX_REPLACE:
+                return (f"The replacement is too long "
+                        f"(maximum {MAX_REPLACE} characters).")
             try:
                 # Parses capture-group references even when the sample does not
                 # match, so a malformed replacement is rejected before saving.
                 compiled.sub(self.replace, "", count=1)
-            except re.error as exc:
+            except (re.error, IndexError) as exc:
                 return f"The replacement is not valid: {exc}"
         error = header_error(self.headers)
         if error:
@@ -131,6 +152,16 @@ class CrawlerRule:
         if not self.replace and not self.headers:
             return "Add a replacement URL or at least one request header."
         return ""
+
+
+@dataclass
+class RuleImport:
+    """Valid rules from an import file and a report of skipped entries."""
+
+    rules: list[CrawlerRule] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    #: Entries past MAX_RULES in the file that were not examined.
+    over_limit: int = 0
 
 
 @dataclass
@@ -204,6 +235,130 @@ class CrawlerRules:
         return RuleHit(url=url)
 
 
+def export_rules_json(rules: Iterable[CrawlerRule]) -> str:
+    """Serialize *rules* as a portable JSON rule pack."""
+    payload = {
+        "format": RULES_FILE_FORMAT,
+        "version": RULES_FILE_VERSION,
+        "rules": [rule.to_dict() for rule in rules],
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+
+def import_rules_json(text: str) -> RuleImport:
+    """Read an exported rule pack or a plain JSON list of rules.
+
+    Invalid entries are skipped and reported in ``RuleImport.problems``.
+    Raises RuleFileError when the file is not a rule pack.
+    """
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise RuleFileError(f"The file is not valid JSON: {exc}") from exc
+    if isinstance(data, list):
+        raw_rules = data
+    elif isinstance(data, dict):
+        marker = data.get("format")
+        if marker is not None and marker != RULES_FILE_FORMAT:
+            raise RuleFileError("The file is not a JDLite LinkCrawler rules export.")
+        version = data.get("version", RULES_FILE_VERSION)
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise RuleFileError("The rules file has an invalid format version.")
+        if version > RULES_FILE_VERSION:
+            raise RuleFileError("The rules file was created by a newer JDLite version.")
+        raw_rules = data.get("rules")
+        if not isinstance(raw_rules, list):
+            raise RuleFileError("The rules file needs a list named “rules”")
+    else:
+        raise RuleFileError(
+            "The rules file needs a list of rules or an object with a “rules” list.")
+
+    result = RuleImport()
+    for position, raw in enumerate(raw_rules):
+        if position >= MAX_RULES:
+            result.over_limit = len(raw_rules) - MAX_RULES
+            break
+        if not isinstance(raw, dict):
+            result.problems.append(f"Entry {position + 1} is not a rule object.")
+            continue
+        length_problem = _field_length_error(raw)
+        if length_problem:
+            result.problems.append(f"Entry {position + 1}: {length_problem}")
+            continue
+        raw_headers = raw.get("headers")
+        if raw_headers is not None:
+            if isinstance(raw_headers, str):
+                headers, header_problem = parse_headers(raw_headers)
+            elif isinstance(raw_headers, dict):
+                headers = {str(name).strip(): str(value).strip()
+                           for name, value in raw_headers.items()}
+                header_problem = header_error(headers)
+            else:
+                headers, header_problem = {}, "Headers must be an object or header text."
+            if header_problem:
+                result.problems.append(f"Entry {position + 1}: {header_problem}")
+                continue
+            raw = {**raw, "headers": headers}
+        rule = CrawlerRule.from_dict(raw)
+        if rule is None:
+            result.problems.append(f"Entry {position + 1} is not a rule object.")
+            continue
+        error = rule.error()
+        if error:
+            result.problems.append(f"Entry {position + 1} ({rule.name}): {error}")
+            continue
+        result.rules.append(rule)
+    return result
+
+
+def _field_length_error(raw: dict[str, Any]) -> str:
+    for key, limit, label in (
+            ("name", MAX_NAME, "The website or rule name"),
+            ("pattern", MAX_PATTERN, "The URL pattern"),
+            ("replace", MAX_REPLACE, "The replacement")):
+        value = raw.get(key)
+        if value is not None and len(str(value)) > limit:
+            return f"{label} is too long (maximum {limit} characters)."
+    return ""
+
+
+def read_rules_file(path: Path) -> RuleImport:
+    """Read a UTF-8 rule pack no larger than MAX_RULE_FILE_BYTES."""
+    file_path = Path(path)
+    if file_path.stat().st_size > MAX_RULE_FILE_BYTES:
+        raise RuleFileError("The rules file is larger than 1 MB.")
+    return import_rules_json(file_path.read_text(encoding="utf-8-sig"))
+
+
+def write_rules_file(path: Path, rules: Iterable[CrawlerRule]) -> None:
+    """Write a rule pack atomically with owner-only permissions.
+
+    Header values can contain credentials, so the new file is always mode
+    0600. A failed write leaves an existing export untouched.
+    """
+    file_path = Path(path)
+    text = export_rules_json(rules)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{file_path.name}.", suffix=".tmp", dir=file_path.parent)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, file_path)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _valid_http_url(url: str) -> bool:
     if not url or any(char.isspace() for char in url):
         return False
@@ -217,7 +372,19 @@ def _valid_http_url(url: str) -> bool:
 __all__ = [
     "CrawlerRule",
     "CrawlerRules",
+    "RuleFileError",
     "RuleHit",
+    "RuleImport",
+    "MAX_NAME",
+    "MAX_PATTERN",
+    "MAX_REPLACE",
+    "MAX_RULE_FILE_BYTES",
+    "RULES_FILE_FORMAT",
+    "RULES_FILE_VERSION",
+    "export_rules_json",
     "header_error",
+    "import_rules_json",
     "parse_headers",
+    "read_rules_file",
+    "write_rules_file",
 ]
