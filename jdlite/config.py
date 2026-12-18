@@ -11,7 +11,7 @@ from .crawler_rules import MAX_RULES
 
 APP_NAME = "jdlite"
 APP_TITLE = "JDLite"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_TAGLINE = "Native Qt download manager"
 APP_ID = "org.jdlite.JDLite"
 APP_AUTHOR = "kimodelle"

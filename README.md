@@ -8,14 +8,44 @@ multi-connection, resumable transfers.
 It is a real Qt application (PyQt6), so it uses the desktop palette — Breeze
 Dark on Plasma — needs no JVM, and starts in well under a second.
 
-Current release: **1.2.0**. Run `jdlite --version` (or `./install.sh --version`)
+Current release: **1.3.0**. Run `jdlite --version` (or `./install.sh --version`)
 to print the installed version.
 
 ![JDLite download list](docs/screenshot.png)
 
 ![JDLite LinkGrabber](docs/linkgrabber.png)
 
-## Release notes — 1.2.0
+## Release notes — 1.3.0
+
+- **LinkCrawler rules and rule files.** URL rewrite and header rules include a
+  per-rule Configure… button, an enabled toggle and validated JSON import and
+  export. Exports are atomic and owner-only.
+- **Takefile, Filecheck and Ex-Load hosters.** Built-in XFileSharingPro plugins
+  handle link checks, free download forms, countdowns, plaintext captchas,
+  password prompts and direct URLs. Passwords and captcha sessions use the
+  hand-off dock and are kept in memory only.
+- **Per-link download folders and folder changes.** Right-click links or
+  packages in the LinkGrabber to set or clear a download folder. Moving a
+  package splits links by their effective folder. Changing the download folder
+  moves unfinished links and their partial files to the new folder.
+- **Temporary file cleanup and safe deletes.** Successful and removed links
+  delete their own `.part`, `.part.json`, `.ytdl` and yt-dlp temp files. Failed
+  links keep resumable data. **Clean errors** removes failed links and orphaned
+  temp files, with protection for finished files and unmounted drives.
+- **LinkGrabber and clipboard.** Grabbed packages persist across restarts.
+  FolderWatch watches a folder for container files, auto-move supports an
+  extension allowlist, the KDE Klipper bridge works when Klipper starts late,
+  and clearing the LinkGrabber allows copying the same link again. Hugging Face
+  package names and file links are corrected.
+- **Archives and containers.** Add ordered archive password lists, configurable
+  extraction targets and **Extract now**. Container imports and empty or
+  malformed input are handled without a password prompt.
+- **Downloads and desktop behavior.** Forwarded single-instance links stay
+  whole, browser failures are shown, and queued yt-dlp jobs keep their
+  reserved output names when the queue changes. Global and per-host scheduler
+  limits work independently.
+
+### 1.2.0
 
 - **Per-link quality picker.** A **Quality…** action on LinkGrabber links and on
   queued links in the Downloads list lets you choose the video stream, its audio
@@ -378,7 +408,7 @@ the whole set is removed, not just its first volume.
 Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
 
 ```bash
-./install.sh              # install the current release, 1.2.0
+./install.sh              # install the current release, 1.3.0
 ./install.sh --version    # print the version that would be installed
 ./install.sh --uninstall  # remove the launcher, menu entry and app files
 ```

@@ -35,6 +35,8 @@ class LocalInstallTest(unittest.TestCase):
 
     def test_install_is_versioned_self_contained_and_uninstalls(self):
         self.assertRegex(APP_VERSION, r"^\d+\.\d+\.\d+$")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"Current release: **{APP_VERSION}**", readme)
         with tempfile.TemporaryDirectory(prefix="jdlite-install-") as tmp:
             root = Path(tmp)
             home = root / "home"
