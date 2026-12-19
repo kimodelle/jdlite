@@ -18,6 +18,7 @@ Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 Requires:       python3 >= 3.10
 Requires:       python3-pyqt6
+Requires:       python3-pyqt6-webengine
 Recommends:     yt-dlp
 Recommends:     ffmpeg
 Recommends:     unzip
@@ -40,13 +41,14 @@ cp -a jdlite %{buildroot}/usr/lib/jdlite/jdlite
 install -Dm755 packaging/launch.py %{buildroot}/usr/lib/jdlite/launch.py
 install -Dm755 /dev/stdin %{buildroot}/usr/bin/jdlite <<'WRAPPER'
 #!/bin/sh
-exec python3 /usr/lib/jdlite/launch.py "$@"
+exec /usr/bin/python3 -E /usr/lib/jdlite/launch.py "$@"
 WRAPPER
 install -Dm644 packaging/org.jdlite.JDLite.desktop \
   %{buildroot}%{_datadir}/applications/org.jdlite.JDLite.desktop
 install -Dm644 assets/jdlite.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg
 install -Dm644 docs/LLM.md %{buildroot}/usr/lib/jdlite/LLM.md
+install -Dm644 requirements.txt %{buildroot}/usr/lib/jdlite/requirements.txt
 find %{buildroot} -exec touch -h -d @%{source_date_epoch} {} +
 
 %files
@@ -54,7 +56,7 @@ find %{buildroot} -exec touch -h -d @%{source_date_epoch} {} +
 /usr/bin/jdlite
 %{_datadir}/applications/org.jdlite.JDLite.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg
-%doc README.md docs/LLM.md
+%doc README.md docs/LLM.md requirements.txt
 
 %changelog
 * Sat Dec 19 2026 kimodelle <277880656+kimodelle@users.noreply.github.com> - 1.4.0-1

@@ -1,8 +1,9 @@
 """Captcha hand-off: recognise a challenge and import the session it produced.
 
-JDLite does not solve captchas.  A challenged link is parked in a queue, its
-URL is handed to the user's browser, and the cookies from the solved session
-are pasted back.  This module owns the two pure pieces of that hand-off:
+JDLite does not solve captchas.  A challenged link is parked in a queue; the
+user solves it in JDLite's embedded browser for hCaptcha or in the system
+browser, then the resulting token/cookies resume the link.  This module owns
+the two pure pieces of that hand-off:
 
 * recognising a challenge page or a yt-dlp challenge error, and
 * turning pasted cookies (a ``Cookie:`` header or a Netscape ``cookies.txt``)

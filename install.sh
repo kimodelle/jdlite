@@ -77,14 +77,36 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-if ! python3 -c 'import PyQt6.QtWidgets' 2>/dev/null; then
+PYTHON_BIN=""
+FALLBACK_PYTHON=""
+for candidate in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$candidate" ] || continue
+    [ -x "$candidate" ] || continue
+    if "$candidate" -E -c 'import PyQt6.QtWidgets' >/dev/null 2>&1; then
+        if "$candidate" -E -c 'import PyQt6.QtWebEngineWidgets' >/dev/null 2>&1; then
+            PYTHON_BIN="$candidate"
+            break
+        fi
+        [ -n "$FALLBACK_PYTHON" ] || FALLBACK_PYTHON="$candidate"
+    fi
+done
+[ -n "$PYTHON_BIN" ] || PYTHON_BIN="$FALLBACK_PYTHON"
+if [ -z "$PYTHON_BIN" ]; then
     echo "error: PyQt6 is required." >&2
+    echo "  Debian/Ubuntu/Linux Mint: sudo apt install python3-pyqt6" >&2
     echo "  Artix/Arch: sudo pacman -S python-pyqt6" >&2
-    echo "  Debian/Ubuntu: sudo apt install python3-pyqt6" >&2
+    echo "  Virtual environment: python3 -m pip install -r \"$HERE/requirements.txt\"" >&2
     exit 1
 fi
 
-if ! python3 -c 'import ctypes.util,sys; sys.exit(0 if ctypes.util.find_library("archive") else 1)' \
+if ! "$PYTHON_BIN" -E -c 'import PyQt6.QtWebEngineWidgets' >/dev/null 2>&1; then
+    echo "note: PyQt6-WebEngine was not found; hCaptcha pages will use the system browser." >&2
+    echo "  Debian/Ubuntu/Linux Mint: sudo apt install python3-pyqt6.qtwebengine" >&2
+    echo "  Artix/Arch: sudo pacman -S python-pyqt6-webengine" >&2
+    echo "  Virtual environment: python3 -m pip install -r \"$HERE/requirements.txt\"" >&2
+fi
+
+if ! "$PYTHON_BIN" -E -c 'import ctypes.util,sys; sys.exit(0 if ctypes.util.find_library("archive") else 1)' \
         >/dev/null 2>&1; then
     echo "note: libarchive was not found; RAR/7z extraction needs libarchive," >&2
     echo "      unrar or 7zip (see the README)." >&2
@@ -97,12 +119,13 @@ find "$APP_DIR/jdlite" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/d
 install -m 755 -- "$HERE/packaging/launch.py" "$APP_DIR/launch.py"
 printf '%s\n' "$VERSION" > "$APP_DIR/VERSION"
 install -m 644 -- "$HERE/docs/LLM.md" "$APP_DIR/LLM.md"
+install -m 644 -- "$HERE/requirements.txt" "$APP_DIR/requirements.txt"
 install -m 644 -- "$HERE/assets/jdlite.svg" "$ICON_FILE"
 # Remove the menu item installed by older copies of this script.
 rm -f -- "$DESKTOP_DIR/jdlite.desktop" "$ICON_DIR/jdlite.svg"
 
-printf '#!/usr/bin/env bash\nexec python3 "%s" "$@"\n' \
-    "$APP_DIR/launch.py" > "$LAUNCHER"
+printf '#!/usr/bin/env bash\nexec "%s" -E "%s" "$@"\n' \
+    "$PYTHON_BIN" "$APP_DIR/launch.py" > "$LAUNCHER"
 chmod 755 -- "$LAUNCHER"
 
 cat > "$DESKTOP_FILE" <<EOF

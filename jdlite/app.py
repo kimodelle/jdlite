@@ -11,6 +11,7 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -329,6 +330,10 @@ class InstanceServer:
 # ------------------------------------------------------------------ main
 def create_gui_application(argv: list[str] | None = None) -> QApplication:
     """Create the desktop QApplication with the shared identity and icon."""
+    # Qt WebEngine requires shared OpenGL contexts.  The attribute must be set
+    # before QApplication exists, even though the embedded browser dialog is
+    # imported and created lazily on the first hCaptcha challenge.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     QApplication.setDesktopFileName(APP_ID)
     app = QApplication(list(argv) if argv is not None else [sys.argv[0]])
     app.setApplicationName(APP_NAME)

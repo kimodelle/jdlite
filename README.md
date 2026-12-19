@@ -33,6 +33,13 @@ For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
 - **LLM quick-start guide.** `docs/LLM.md` gives a compact walkthrough of the
   headless API, window reveal, logs and common error codes. `install.sh`
   installs it as `LLM.md` beside the app.
+- **Ex-load hCaptcha hand-off without a solver.** hCaptcha pages open in an
+  embedded Qt WebEngine window inside JDLite. Tick the checkbox; JDLite
+  captures the `h-captcha-response` token and session cookies, waits the
+  ex-load countdown, submits the form and downloads the file. The embedded
+  browser uses the configured JDLite proxy, including proxy authentication.
+  If PyQt6-WebEngine cannot be used, JDLite falls back to the system browser
+  and the existing paste/token prompt. No solver service is configured.
 - **LinkCrawler and hoster updates.** Built-in site scripts, ex-load detection
   rules and captcha hand-off improvements keep current file-host pages working.
 
@@ -110,8 +117,8 @@ not application features for this Linux-only project and are not compared.
 | Media quality picker | Partial | **Quality…** on LinkGrabber links and queued downloads: choose the video stream, audio stream and output container before download. Only yt-dlp links that expose separate formats; quality cannot change after download data starts. |
 | Account / hoster credentials | Partial | Store host, username, password, enabled and premium flags and a comment; keyring through `secret-tool`, obfuscated otherwise; HTTP Basic auth headers. No hoster-specific login, cookie refresh or premium API; the premium flag is stored and shown but no hoster plugin consumes it. |
 | Hoster / decrypt plugins | Partial | Built-in XFileSharingPro plugins for takefile.link (with its subdomains), filecheck.link and ex-load.com copy JDownloader's free-download page flow: link check, free form, countdown, ex-load plaintext captcha, password-protected files, a second download1 pass, the current ex-load download2-only page, and direct-URL extraction. Page detection reports file not found, invalid file, premium-only files, expired download sessions, skipped countdowns, wait limits, wrong captcha and server errors. No generic plugin loader or decrypters; MEGA/1fichier/Rapidgator and premium hoster logins get no special handling. |
-| Captcha hand-off | Partial | Recognises Cloudflare managed-challenge/Turnstile, reCAPTCHA, hCaptcha and generic forms; pauses the link, opens the oldest challenge and resumes after pasted or Netscape cookies are imported. Also asks for a file password in the same dock. Manual only: no OCR, recogniser farm or bundled solver; a site can reject the session. |
-| Proxy | Implemented | One HTTP/HTTPS proxy URL with optional user and password; used by the HTTP engine and passed to yt-dlp as `--proxy`. One static proxy only; no pool or rotation. |
+| Captcha hand-off | Partial | Recognises Cloudflare managed-challenge/Turnstile, reCAPTCHA, hCaptcha and generic forms; pauses the link and opens the oldest challenge. For hCaptcha (ex-load), opens the page in an embedded Qt WebEngine window, lets the user tick the checkbox, captures the `h-captcha-response` token and session cookies, then resumes automatically. Without PyQt6-WebEngine it falls back to the system browser and the dock's cookie/token paste or Netscape import. Also asks for a file password in the same dock. Other providers use browser-plus-paste. No OCR, recogniser farm or solver service; a site can still reject the session. |
+| Proxy | Implemented | One HTTP/HTTPS proxy URL with optional user and password; used by the HTTP engine, passed to yt-dlp as `--proxy`, and used by the embedded hCaptcha WebEngine dialog (including proxy authentication). One static proxy only; no pool or rotation. The embedded browser reads a changed proxy only after an application restart; when the field is empty Chromium uses the system proxy. |
 | Multiple IP addresses | Not implemented | No pool of outbound IP addresses. The objective is several outbound addresses (proxy URLs or local source addresses) assigned by website, with IP rotation from the per-website request rules. |
 | IPv6 toggle | Not implemented | No setting enables or disables IPv6. Connections use the system resolver's default address family. The objective is an application toggle that turns IPv6 off or on for link checks, page scraping, downloads and yt-dlp. |
 | Browser fingerprints | Partial | One application-wide User-Agent setting is sent by HTTP checks, HTTP downloads and yt-dlp; LinkCrawler rules can add request headers. No named browser profiles, per-website fingerprint sets or rotation. |
@@ -222,10 +229,14 @@ The detection rules cover the current ex-load page layout and older XFS pages:
   seconds` text with nested tags, and older countdown markups. A free page
   shows `countdown 30 s` in its grab comment.
 - **Captcha:** an hCaptcha widget on the form adds `hCaptcha required` to the
-  comment. Download start sends the link to the browser hand-off instead of
-  posting the form without a token, because the site answers such a POST with a
-  redirect to its premium page. A solved widget token pasted into the hand-off
-  is sent as `h-captcha-response` in the `download2` POST.
+  comment. Download start opens the page in JDLite's embedded Qt WebEngine
+  hand-off instead of posting the form without a token, because the site
+  answers such a POST with a redirect to its premium page. The dialog clicks
+  the page's Free Download button to render the template's widget; after the
+  checkbox is ticked, JDLite captures the `h-captcha-response` token and the
+  site cookies, refreshes the form, waits its countdown, and sends the token as
+  `h-captcha-response` in the `download2` POST. Without PyQt6-WebEngine the
+  system browser opens and the token/cookies are pasted into the hand-off dock.
 - **Expired session:** `Expired download session` makes download start reload
   the file page for a fresh `rand` token and retry, up to two reloads.
 - **Retry/limit errors:** `Skipped countdown`, wait-limit messages such as
@@ -280,15 +291,27 @@ link. Only the first 64 KiB of the page is inspected, and an ordinary 403 page
 without those markers stays an ordinary **Error** rather than a captcha.
 yt-dlp's bot-check and captcha errors use the same path. The challenged link
 becomes **Captcha required**, is not retried, stays pending (so the queue never
-reports that everything finished) and is not touched by Pause/Stop/Start. The
-oldest challenge opens in the default browser once automatically when it is
-added while downloads are running; additional challenges wait in the
-**Captcha and password hand-off** dock. While the queue is running, resolving,
-skipping or
-removing the head opens the next one. A restored or paused queue does not open
-a browser on its own; press **Open in browser** to start a hand-off.
+reports that everything finished) and is not touched by Pause/Stop/Start. For an hCaptcha challenge (including ex-load) JDLite opens the page in an
+embedded Qt WebEngine window inside the app. The embedded page uses the
+configured JDLite proxy when one is set (a changed proxy needs a restart).
+Ex-load hides its widget in a template, so the dialog clicks the page's Free
+Download button to clone the checkbox into the page. Tick the hCaptcha checkbox (and solve any follow-up
+challenge it shows); the dialog reads the `h-captcha-response` value and the
+session cookies from its isolated browser profile, then resumes the link
+automatically. JDLite fetches the ex-load form again, sends the captured token
+and cookies, waits the form's countdown, and downloads the returned link. No
+solver service, OCR or third-party captcha service is used or configured.
 
-Solve the page, then press **Import & resume**. Paste cookies as
+The oldest challenge opens automatically once when it is added while downloads
+are running; additional challenges wait in the **Captcha and password
+hand-off** dock. While the queue is running, resolving, skipping or removing
+the head opens the next one. A restored or paused queue does not open a browser
+on its own; press **Open in browser** to start a hand-off. If PyQt6-WebEngine
+is not installed or cannot start, the system browser opens instead and the dock
+asks for the token and cookies.
+
+For other providers and for the system-browser fallback, solve the page, then
+press **Import & resume**. Paste cookies as
 `name=value; …` or load a Netscape `cookies.txt` when the site needs them;
 entries for other domains are ignored, and a cookie-only session with no
 cookie for the challenged host is refused instead of resuming. For a supported
@@ -348,8 +371,21 @@ link produces no candidate, so media reachable only deeper is not discovered.
 
 ## Requirements
 
-**Required to run:** Python ≥ 3.10 with PyQt6 (`python-pyqt6`). On Artix/Arch:
-`sudo pacman -S python-pyqt6`.
+**Required to run:** Python ≥ 3.10 with PyQt6. The embedded ex-load hCaptcha
+hand-off uses PyQt6-WebEngine, listed in `requirements.txt` (packaged as
+`python3-pyqt6.qtwebengine` on Debian/Ubuntu/Linux Mint,
+`python-pyqt6-webengine` on Artix/Arch and `python3-pyqt6-webengine` on
+Fedora). On Artix/Arch: `sudo pacman -S python-pyqt6 python-pyqt6-webengine`.
+On Debian/Ubuntu/Linux Mint:
+`sudo apt install python3-pyqt6 python3-pyqt6.qtwebengine`. In a virtual
+environment: `python3 -m pip install -r requirements.txt` (or
+`pip install PyQt6 PyQt6-WebEngine`). If PyQt6-WebEngine cannot be imported,
+JDLite still runs and uses the system browser fallback for hCaptcha pages.
+`run.sh` and the installed launcher use a Python that has PyQt6 (preferring
+`/usr/bin/python3`), so an activated virtual environment without PyQt6 does
+not stop JDLite. The installed and packaged launchers start Python with `-E`,
+so `PYTHONPATH` or other Python environment variables cannot inject a broken
+PyQt6 module.
 
 RAR/7z extraction uses `unrar`/`7zip` when installed and falls back to the
 system **libarchive**, which is part of a normal Linux install. Without
@@ -846,7 +882,7 @@ PYTHONPATH=. python3 -m unittest tests.test_agent_log tests.test_agent_api -q  #
 TMP=$(mktemp -d)
 XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" \
 XDG_DATA_HOME="$TMP/data" PYTHONPATH=. \
-    python3 -m unittest discover -s tests -t tests                 # 589 tests
+    python3 -m unittest discover -s tests -t tests                 # 604 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 PYTHONPATH=. python3 tests/ui_desktop.py tray                 # real tray host
 JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \

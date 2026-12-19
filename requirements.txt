@@ -1,0 +1,5 @@
+# Required Python dependencies for JDLite.
+PyQt6>=6.2
+# Embedded Qt WebEngine view for the hCaptcha hand-off (ex-load). If it cannot
+# be imported, JDLite falls back to the system browser and the paste/token box.
+PyQt6-WebEngine>=6.2

@@ -50,10 +50,13 @@ class CaptchaPanel(QWidget):
         self.title.setProperty("heading", True)
         root.addWidget(self.title)
         self.hint = QLabel(
-            "Challenged and password-protected downloads wait here. Solve a "
-            "captcha in your browser and paste its cookies, or paste the "
-            "widget response token when one is asked for. Enter a file "
-            "password in its own field. The queue keeps the links in order."
+            "Challenged and password-protected downloads wait here. For an "
+            "hCaptcha page, tick the checkbox in the JDLite browser window: "
+            "the token and cookies are captured and the download resumes "
+            "automatically. Without the embedded browser, solve it in your "
+            "system browser and paste its cookies, or paste the widget "
+            "response token when one is asked for. Enter a file password in "
+            "its own field. The queue keeps the links in order."
         )
         self.hint.setProperty("dim", True)
         self.hint.setWordWrap(True)

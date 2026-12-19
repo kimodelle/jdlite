@@ -17,6 +17,31 @@ APP_ID = "org.jdlite.JDLite"
 APP_AUTHOR = "kimodelle"
 APP_INSPIRATION = "JDownloader"
 
+PYQT6_MISSING_HINT = (
+    "JDLite needs PyQt6. Install it with:\n"
+    "  Debian/Ubuntu/Linux Mint: sudo apt install python3-pyqt6\n"
+    "  Artix/Arch: sudo pacman -S python-pyqt6\n"
+    "  Virtual environment: python3 -m pip install PyQt6"
+)
+
+
+def is_pyqt6_import_error(exc: BaseException) -> bool:
+    """True when an ImportError comes from a missing or broken PyQt6."""
+    name = getattr(exc, "name", "") or ""
+    text = str(exc)
+    if (name == "PyQt6" or name.startswith("PyQt6.")
+            or "PyQt6" in text or "libQt6" in text):
+        return True
+    tb = exc.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__", "") or ""
+        filename = (tb.tb_frame.f_code.co_filename or "").replace("\\", "/")
+        if (module == "PyQt6" or module.startswith("PyQt6.")
+                or "/PyQt6/" in filename or filename.endswith("/PyQt6.py")):
+            return True
+        tb = tb.tb_next
+    return False
+
 
 # --------------------------------------------------------------------------- paths
 def _xdg(env: str, fallback: str) -> Path:

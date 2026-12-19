@@ -33,6 +33,126 @@ class LocalInstallTest(unittest.TestCase):
         )
         return result
 
+    def test_run_and_install_work_when_venv_python_lacks_pyqt6(self):
+        system_python = Path("/usr/bin/python3")
+        if not system_python.is_file():
+            self.skipTest("no /usr/bin/python3")
+        probe = subprocess.run(
+            [str(system_python), "-c", "import PyQt6.QtWidgets"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if probe.returncode != 0:
+            self.skipTest("system python has no PyQt6")
+
+        with tempfile.TemporaryDirectory(prefix="jdlite-venv-") as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            data = root / "data"
+            config = root / "config"
+            cache = root / "cache"
+            fake_bin = root / "venv-bin"
+            for path in (home, data, config, cache, fake_bin):
+                path.mkdir()
+            fake_python = fake_bin / "python3"
+            fake_python.write_text(
+                "#!/bin/sh\nexec /usr/bin/python3 -S \"$@\"\n", encoding="utf-8")
+            fake_python.chmod(0o755)
+
+            env = os.environ.copy()
+            env.update({
+                "HOME": str(home),
+                "XDG_DATA_HOME": str(data),
+                "XDG_CONFIG_HOME": str(config),
+                "XDG_CACHE_HOME": str(cache),
+                "PATH": str(fake_bin) + os.pathsep + env.get("PATH", ""),
+                "LANG": "C.UTF-8",
+            })
+            env.pop("PYTHONPATH", None)
+            env.pop("PYTHONHOME", None)
+
+            missing = subprocess.run(
+                [str(fake_python), "-c", "import PyQt6"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(missing.returncode, 0,
+                                "fake venv python unexpectedly has PyQt6")
+
+            # run.sh must fall back to /usr/bin/python3, not the venv python.
+            run = self._run([str(ROOT / "run.sh"), "--version"],
+                            env=env, cwd=ROOT)
+            self.assertEqual(run.stdout.strip(), f"{APP_TITLE} {APP_VERSION}")
+
+            # The installed launcher must record and use that interpreter too.
+            installed = self._run([str(ROOT / "install.sh")], env=env, cwd=root)
+            self.assertIn(f"Installed {APP_TITLE} {APP_VERSION}", installed.stdout)
+            launcher = home / ".local" / "bin" / "jdlite"
+            launcher_text = launcher.read_text(encoding="utf-8")
+            self.assertIn(str(system_python), launcher_text)
+            self.assertIn(" -E ", launcher_text)
+            installed_version = self._run(
+                [str(launcher), "--version"], env=env, cwd=root).stdout.strip()
+            self.assertEqual(installed_version, f"{APP_TITLE} {APP_VERSION}")
+
+            # The installed launcher ignores PYTHONPATH, even when it contains
+            # a broken PyQt6 module, while the active venv also lacks PyQt6.
+            bare_broken = root / "bare-broken-pyqt"
+            (bare_broken / "PyQt6").mkdir(parents=True)
+            (bare_broken / "PyQt6" / "__init__.py").write_text(
+                'raise ImportError("boom")\n', encoding="utf-8")
+            polluted_env = env | {"PYTHONPATH": str(bare_broken)}
+            polluted_version = self._run(
+                [str(launcher), "--version"], env=polluted_env,
+                cwd=root).stdout.strip()
+            self.assertEqual(polluted_version, f"{APP_TITLE} {APP_VERSION}")
+
+            # A direct `python -m jdlite` without PyQt6 explains the dependency.
+            direct_env = env | {"PYTHONPATH": str(ROOT)}
+            direct = subprocess.run(
+                [str(fake_python), "-m", "jdlite", "--version"],
+                cwd=ROOT, env=direct_env, capture_output=True, text=True,
+                timeout=30,
+            )
+            self.assertEqual(direct.returncode, 1)
+            self.assertIn("PyQt6", direct.stderr)
+            self.assertIn("python3-pyqt6", direct.stderr)
+            self.assertIn("Linux Mint", direct.stderr)
+            launch = subprocess.run(
+                [str(fake_python), str(ROOT / "packaging" / "launch.py"),
+                 "--version"],
+                cwd=ROOT, env=direct_env, capture_output=True, text=True,
+                timeout=30,
+            )
+            self.assertEqual(launch.returncode, 1)
+            self.assertIn("PyQt6", launch.stderr)
+            self.assertIn("Linux Mint", launch.stderr)
+
+            # A broken PyQt6 shared library also gets the hint, not a traceback.
+            broken = root / "broken-pyqt"
+            (broken / "PyQt6").mkdir(parents=True)
+            (broken / "PyQt6" / "__init__.py").write_text(
+                'raise ImportError("libQt6Widgets.so.6: cannot open shared '
+                'object file")\n', encoding="utf-8")
+            broken_env = direct_env | {
+                "PYTHONPATH": os.pathsep.join((str(broken), str(ROOT)))}
+            for broken_env_case in (
+                broken_env,
+                direct_env | {"PYTHONPATH": os.pathsep.join(
+                    (str(bare_broken), str(ROOT)))},
+            ):
+                for argv in (
+                    [str(fake_python), "-m", "jdlite", "--version"],
+                    [str(fake_python), str(ROOT / "packaging" / "launch.py"),
+                     "--version"],
+                ):
+                    with self.subTest(argv=argv, env=broken_env_case):
+                        broken_run = subprocess.run(
+                            argv, cwd=ROOT, env=broken_env_case,
+                            capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertEqual(broken_run.returncode, 1)
+                        self.assertIn("PyQt6", broken_run.stderr)
+                        self.assertNotIn("Traceback", broken_run.stderr)
+
     def test_install_is_versioned_self_contained_and_uninstalls(self):
         self.assertRegex(APP_VERSION, r"^\d+\.\d+\.\d+$")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -88,6 +208,10 @@ class LocalInstallTest(unittest.TestCase):
                 (app_dir / "LLM.md").read_bytes(),
                 (ROOT / "docs" / "LLM.md").read_bytes(),
             )
+            self.assertEqual(
+                (app_dir / "requirements.txt").read_bytes(),
+                (ROOT / "requirements.txt").read_bytes(),
+            )
             self.assertIn("LLM guide", installed.stdout)
             self.assertTrue(os.access(launcher, os.X_OK))
             self.assertTrue(desktop.is_file())
@@ -103,6 +227,7 @@ class LocalInstallTest(unittest.TestCase):
             self.assertTrue(os.access(launch_py, os.X_OK))
             launcher_text = launcher.read_text()
             self.assertIn(str(launch_py), launcher_text)
+            self.assertIn(" -E ", launcher_text)
             self.assertNotIn("-m jdlite", launcher_text)
             self.assertNotIn(str(ROOT), launcher_text,
                              "the launcher must run the installed copy, not the checkout")

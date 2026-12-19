@@ -4,6 +4,24 @@ JDLite is a native Qt download manager for Linux. It has a GUI and a headless
 agent API. Use the headless API to add links, inspect the LinkGrabber, move
 links to Downloads, control downloads, read the failure log and stop the agent.
 
+## Prerequisite: PyQt6
+
+JDLite needs Python 3.10 or newer and PyQt6. Check with
+`python3 -c 'import PyQt6.QtWidgets'`. For the embedded ex-load hCaptcha
+hand-off install PyQt6-WebEngine too (`python3 -c 'import PyQt6.QtWebEngineWidgets'`);
+it is listed in `requirements.txt`. On Debian, Ubuntu or Linux Mint run
+`sudo apt install python3-pyqt6 python3-pyqt6.qtwebengine`. On Artix or Arch
+run `sudo pacman -S python-pyqt6 python-pyqt6-webengine`. In a virtual
+environment run `python3 -m pip install -r requirements.txt`, or from a source
+checkout run the same command. The local installer copies `requirements.txt`
+beside the installed `LLM.md`. If PyQt6-WebEngine cannot be imported, JDLite
+still starts and uses the system browser plus the paste/token hand-off for
+hCaptcha pages. `run.sh` and the installed
+`jdlite` launcher use a Python that has PyQt6 (preferring `/usr/bin/python3`),
+so an active virtual environment without PyQt6 does not stop the app. The
+installed and packaged launchers start Python with `-E`, so `PYTHONPATH` or
+other Python environment variables cannot inject a broken PyQt6.
+
 ## Fast path
 
 ```bash
@@ -79,8 +97,15 @@ jdlite agent call shutdown
   `probe_links`, `auto_start` and `show_gui_when_headless`. Check the catalog
   for exact parameters. Proxy passwords and account secrets stay out of the API.
 - `challenges` lists waiting captcha, session or file-password requests.
-  Headless mode opens no browser. Use `resume_challenge` with cookie/session
-  text or input, `resume_password` with the file password, or `skip_challenge`.
+  For an ex-load hCaptcha page in the GUI (or an agent with
+  `show_gui_when_headless` on), JDLite opens the page in an embedded Qt
+  WebEngine window; tick the checkbox there and the captured token and
+  cookies resume the download automatically, with no solver service. The
+  embedded browser uses the configured JDLite proxy, including proxy
+  authentication; restart JDLite after changing the proxy. A
+  windowless headless agent opens no browser: solve the page in a browser and
+  send the cookies and `h-captcha-response` token with `resume_challenge`.
+  Use `resume_password` with the file password, or `skip_challenge`.
 - `log_report` (`report_failure`), `log_query` (`log_list`) and `log_clear`
   read and write the structured failure log. CLI shortcuts:
 
@@ -98,8 +123,11 @@ Secrets in `details` are redacted.
 
 Turn on Settings → General → **Show the window while the headless agent runs**
 (or set `show_gui_when_headless` to `true` before starting `agent serve`).
-Then the daemon opens the normal JDLite window on its queue. If that window is
-hidden in the tray, run `jdlite` to show it again:
+Then the daemon opens the normal JDLite window on its queue. Ex-load hCaptcha
+challenges open in that window's embedded browser and resume after the
+checkbox is ticked; without a window, use a separate browser and
+`resume_challenge`. If the window is hidden in the tray, run `jdlite` to show
+it again:
 
 ```bash
 jdlite                         # shows the hidden agent window

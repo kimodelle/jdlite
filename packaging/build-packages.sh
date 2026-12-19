@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build JDLite 1.4.0 packages for Artix, Debian and Red Hat.
-# The source archive comes from tag v1.4.0. Output goes to dist/ by default;
-# pass another output directory as the first argument.
+# The source archive comes from the current working tree. Output goes to dist/
+# by default; pass another output directory as the first argument.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -10,7 +10,6 @@ repo=$(cd "$here/.." && pwd)
 . "$here/common.sh"
 
 version=$PACKAGE_VERSION
-source_ref="v$version"
 source_date_epoch=$SOURCE_DATE_EPOCH
 packager=$PACKAGER
 out_arg=${1:-"$repo/dist"}
@@ -42,11 +41,6 @@ check_line "$here/debian/rules" "^SOURCE_DATE_EPOCH \?= $source_date_epoch$"
 check_line "$here/redhat/jdlite.spec" "^Version:[[:space:]]+$version$"
 check_line "$here/redhat/jdlite.spec" "^%global source_date_epoch $source_date_epoch$"
 
-if ! git -C "$repo" rev-parse -q --verify "refs/tags/$source_ref^{commit}" >/dev/null; then
-  echo "Missing git tag $source_ref. Fetch tags with: git fetch --tags" >&2
-  exit 1
-fi
-
 mkdir -p -- "$out_arg"
 out_dir=$(cd -- "$out_arg" && pwd -P)
 
@@ -62,12 +56,51 @@ rm -rf -- "$work_dir"
 mkdir -p -- "$work_dir"
 trap 'rm -rf -- "$work_dir"' EXIT
 
-echo "==> Creating source archive from $source_ref"
-git -C "$repo" archive --format=tar --prefix="jdlite-$version/" "$source_ref" |
-  gzip -n -9 > "$work_dir/jdlite-$version.tar.gz"
-actual_sha256=$(sha256sum "$work_dir/jdlite-$version.tar.gz" | cut -d' ' -f1)
+echo "==> Creating source archive from the working tree"
+stage="$work_dir/stage"
+prefix="jdlite-$version"
+mkdir -p "$stage/$prefix"
+# Recipe files are applied from this working tree, not from the source
+# archive. Their pinned checksum lives outside the archive, so edits to the
+# recipes do not change the source archive hash. Keep this exclusion list in
+# sync with packaging/README.md.
+declare -A git_modes=()
+while IFS= read -r -d '' entry; do
+  mode=${entry%% *}
+  rest=${entry#* }
+  entry_path=${rest#*$'\t'}
+  git_modes["$entry_path"]=$mode
+done < <(git -C "$repo" ls-files -s -z)
+mapfile -d '' -t source_files < <(
+  git -C "$repo" ls-files -z --cached --others --exclude-standard
+)
+for path in "${source_files[@]}"; do
+  case "$path" in
+    packaging/README.md|packaging/build-packages.sh|packaging/common.sh|packaging/artix/*|packaging/debian/*|packaging/redhat/*)
+      continue
+      ;;
+  esac
+  if [ ! -e "$repo/$path" ] && [ ! -L "$repo/$path" ]; then
+    continue
+  fi
+  dir=$(dirname -- "$path")
+  mkdir -p "$stage/$prefix/$dir"
+  if [ -L "$repo/$path" ]; then
+    ln -s -- "$(readlink -- "$repo/$path")" "$stage/$prefix/$path"
+  elif [ "${git_modes[$path]:-100644}" = "100755" ]; then
+    install -m 755 -- "$repo/$path" "$stage/$prefix/$path"
+  else
+    install -m 644 -- "$repo/$path" "$stage/$prefix/$path"
+  fi
+done
+tar --sort=name --format=gnu --mtime="@$source_date_epoch" \
+  --owner=0 --group=0 --numeric-owner \
+  -C "$stage" -cf - "$prefix" |
+  gzip -n -9 > "$work_dir/$prefix.tar.gz"
+actual_sha256=$(sha256sum "$work_dir/$prefix.tar.gz" | cut -d' ' -f1)
 if [[ "$actual_sha256" != "$SOURCE_SHA256" ]]; then
-  echo "Source archive checksum mismatch: $actual_sha256" >&2
+  echo "Source archive checksum mismatch: $actual_sha256 (expected $SOURCE_SHA256)" >&2
+  echo "Update SOURCE_SHA256 in packaging/common.sh and packaging/artix/PKGBUILD." >&2
   exit 1
 fi
 

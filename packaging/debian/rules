@@ -25,7 +25,7 @@ binary: build
 	install -d $(STAGE)/usr/lib/jdlite $(STAGE)/usr/bin $(STAGE)/DEBIAN
 	cp -a jdlite $(STAGE)/usr/lib/jdlite/jdlite
 	install -Dm755 packaging/launch.py $(STAGE)/usr/lib/jdlite/launch.py
-	printf '%s\n' '#!/bin/sh' 'exec python3 /usr/lib/jdlite/launch.py "$$@"' > $(STAGE)/usr/bin/jdlite
+	printf '%s\n' '#!/bin/sh' 'exec /usr/bin/python3 -E /usr/lib/jdlite/launch.py "$$@"' > $(STAGE)/usr/bin/jdlite
 	chmod 755 $(STAGE)/usr/bin/jdlite
 	install -Dm644 packaging/org.jdlite.JDLite.desktop \
 		$(STAGE)/usr/share/applications/org.jdlite.JDLite.desktop
@@ -33,7 +33,9 @@ binary: build
 		$(STAGE)/usr/share/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg
 	install -Dm644 README.md $(STAGE)/usr/share/doc/jdlite/README.md
 	install -Dm644 docs/LLM.md $(STAGE)/usr/lib/jdlite/LLM.md
+	install -Dm644 requirements.txt $(STAGE)/usr/lib/jdlite/requirements.txt
 	install -Dm644 docs/LLM.md $(STAGE)/usr/share/doc/jdlite/LLM.md
+	install -Dm644 requirements.txt $(STAGE)/usr/share/doc/jdlite/requirements.txt
 	install -Dm644 debian/copyright $(STAGE)/usr/share/doc/jdlite/copyright
 	gzip -9nc debian/changelog > $(STAGE)/usr/share/doc/jdlite/changelog.Debian.gz
 	chmod 644 $(STAGE)/usr/share/doc/jdlite/changelog.Debian.gz

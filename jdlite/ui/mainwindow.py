@@ -40,6 +40,7 @@ from PyQt6.QtWidgets import (
 from ..about import about_html
 from ..accounts import AccountStore
 from ..automove import AutoMovePolicy
+from ..browser_challenge import BrowserChallengeDialog, webengine_status
 from ..clipboardsource import ClipboardSource
 from ..archive import missing_tool_packages
 from ..config import APP_TITLE, APP_VERSION, UI_FILE, Settings, config_dir, save_settings
@@ -126,6 +127,9 @@ class MainWindow(QMainWindow):
         )
         self._tray_note_shown = False
         self._captcha_pinned = False
+        #: Embedded hCaptcha browser windows, keyed by challenge uid.
+        self._challenge_browsers: dict[str, BrowserChallengeDialog] = {}
+        self._pending_challenge_uid = ""
         self._clean_thread: threading.Thread | None = None
         self._action_icons: dict[str, str] = {}
         self._tray: Tray | None = None
@@ -485,9 +489,11 @@ class MainWindow(QMainWindow):
         self.manager.challengeOpened.connect(self._on_challenge_opened)
         self.cleanErrorsPlanned.connect(self._apply_clean_errors)
         self.captcha_dock.installEventFilter(self)
-        # Only the window hands challenge URLs to the desktop; a headless
-        # engine or test manager never launches a browser on its own.
-        self.manager.browser_opener = self._open_in_browser
+        # Only the window hands challenge URLs to a browser; a headless
+        # engine or test manager never launches a browser on its own.  For an
+        # hCaptcha challenge the window prefers its embedded WebEngine view;
+        # _open_in_browser remains the system-browser fallback.
+        self.manager.browser_opener = self._open_handoff_browser
 
         self.grabber.changed.connect(self._on_grab_changed)
         self.grabber.status.connect(self.grabber_page.set_status)
@@ -1123,8 +1129,98 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ captcha
     def _open_in_browser(self, url: str) -> bool:
-        """Manager opener: hand a challenge URL to the desktop browser."""
+        """Hand a challenge URL to the desktop browser (fallback path)."""
         return self._open_external(url, "the captcha")
+
+    def _open_handoff_browser(self, url: str) -> bool:
+        """Manager opener: embed hCaptcha in JDLite, else use the desktop."""
+        entries = [entry for entry in self.manager.captcha_queue()
+                   if entry.kind != "password" and entry.url == url
+                   and entry.provider == "hCaptcha"]
+        if self._pending_challenge_uid:
+            exact = [entry for entry in entries
+                     if entry.uid == self._pending_challenge_uid]
+            if exact:
+                entries = exact
+        entry = next((item for item in entries
+                      if item.uid in self._challenge_browsers), None)
+        if entry is None and entries:
+            entry = entries[0]
+        if entry is not None and self._open_embedded_challenge(entry.uid, entry.url):
+            return True
+        return self._open_in_browser(url)
+
+    def _open_embedded_challenge(self, uid: str, url: str) -> bool:
+        """Open (or raise) the embedded hCaptcha dialog for *uid*."""
+        existing = self._challenge_browsers.get(uid)
+        if existing is not None:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return True
+        available, reason = webengine_status(self.settings.proxy)
+        if not available:
+            self._log("info", "Embedded browser unavailable "
+                              f"({reason}); using the system browser for the hCaptcha hand-off")
+            return False
+        try:
+            dialog = BrowserChallengeDialog(
+                uid, url, user_agent=self.settings.user_agent,
+                proxy=self.settings.proxy, parent=self)
+        except Exception as exc:  # missing library/display must not block the queue
+            log.warning("embedded browser dialog failed: %s", exc)
+            self._log("warning", "Embedded browser could not start "
+                                 f"({exc}); using the system browser")
+            return False
+        dialog.captured.connect(self._on_browser_captured)
+        dialog.fallbackRequested.connect(self._fallback_to_system_browser)
+        dialog.finished.connect(
+            lambda _result, target=uid: self._forget_browser_dialog(target))
+        self._challenge_browsers[uid] = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        self._log("info", "Opened the hCaptcha challenge in JDLite's embedded browser")
+        return True
+
+    def _forget_browser_dialog(self, uid: str) -> None:
+        dialog = self._challenge_browsers.pop(uid, None)
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def _prune_browser_dialogs(self) -> None:
+        active = {entry.uid for entry in self.manager.captcha_queue()}
+        for uid in list(self._challenge_browsers):
+            if uid in active:
+                continue
+            dialog = self._challenge_browsers.pop(uid, None)
+            if dialog is not None:
+                dialog.reject()
+                dialog.deleteLater()
+
+    def _on_browser_captured(self, uid: str, session: str) -> None:
+        self._resume_captcha(uid, session)
+        dialog = self._challenge_browsers.get(uid)
+        if dialog is not None:
+            dialog.accept()
+
+    def _fallback_to_system_browser(self, uid: str) -> None:
+        entry = self._handoff_entry(uid)
+        dialog = self._challenge_browsers.pop(uid, None)
+        if dialog is not None:
+            dialog.reject()
+            dialog.deleteLater()
+        if entry is None:
+            return
+        opened = self._open_in_browser(entry.url)
+        if opened:
+            self.captcha_panel.set_message(
+                "System browser opened — solve the hCaptcha there, then paste "
+                "the cookies and/or h-captcha-response token.")
+        else:
+            self.captcha_panel.set_message(
+                "Could not open a browser. Open the link shown above yourself, "
+                "then paste the cookies or response token.", error=True)
 
     def _open_external(self, url: str, description: str) -> bool:
         """Open a URL and show a visible reason when the desktop cannot.
@@ -1159,6 +1255,8 @@ class MainWindow(QMainWindow):
     def _refresh_captchas(self, show: bool = False) -> None:
         entries = self.manager.captcha_queue()
         self.captcha_panel.set_challenges(entries)
+        if self._challenge_browsers:
+            QTimer.singleShot(0, self._prune_browser_dialogs)
         count = len(entries)
         # isVisible() is false whenever the whole window is hidden to the
         # tray; use the dock's own hidden flag for its logical state.
@@ -1204,6 +1302,20 @@ class MainWindow(QMainWindow):
         self.captcha_dock.raise_()
         self.captcha_panel.select_challenge(uid)
         self._sync_captcha_action()
+        if uid in self._challenge_browsers:
+            self.captcha_panel.set_message(
+                "The JDLite browser window is open — tick the hCaptcha "
+                "checkbox there; the token and cookies are captured "
+                "automatically.")
+            self.statusBar().showMessage(
+                "hCaptcha open — tick the checkbox in the JDLite browser window",
+                8000)
+        else:
+            entry = self._handoff_entry(uid)
+            if entry is not None and entry.kind != "password":
+                self.captcha_panel.set_message(
+                    "Browser opened — solve the challenge, then paste the "
+                    "cookies and/or response token.")
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         """Treat a real dock close as unpinning, not a tab switch."""
@@ -1219,13 +1331,22 @@ class MainWindow(QMainWindow):
     def _open_captcha(self, uid: str) -> None:
         self.captcha_dock.setVisible(True)
         self.captcha_dock.raise_()
-        opened = self.manager.open_challenge(uid)
+        self._pending_challenge_uid = uid
+        try:
+            opened = self.manager.open_challenge(uid)
+        finally:
+            self._pending_challenge_uid = ""
         # The queue refresh preserves the old selection; follow the entry this
         # action targeted so a later Import & resume cannot hit another link.
         self.captcha_panel.select_challenge(uid)
         self._sync_captcha_action()
         entry = self._handoff_entry(uid)
-        if opened and entry is not None and entry.kind == "password":
+        if opened and uid in self._challenge_browsers:
+            self.captcha_panel.set_message(
+                "The JDLite browser window is open — tick the hCaptcha "
+                "checkbox there; the token and cookies are captured "
+                "automatically.")
+        elif opened and entry is not None and entry.kind == "password":
             self.captcha_panel.set_message(
                 "Browser opened — enter the file password in the panel.")
         elif opened:
@@ -1237,17 +1358,18 @@ class MainWindow(QMainWindow):
                 "Could not open a browser. Open the link shown above yourself, "
                 "then paste the cookies or response token.", error=True)
 
-    def _resume_captcha(self, uid: str, session: str) -> None:
+    def _resume_captcha(self, uid: str, session: str) -> bool:
         error = self.manager.resume_challenge(uid, session)
         if error:
             self.captcha_panel.set_message(error, error=True)
-            return
+            return False
         found = self.manager.lookup(uid)
         name = found[1].display_name if found else "download"
         self.captcha_panel.clear_session()
         self.captcha_panel.clear_token()
         self.captcha_panel.set_message("")
         self.statusBar().showMessage(f"Hand-off imported — resuming {name}", 6000)
+        return True
 
     def _resume_password(self, uid: str, password: str) -> None:
         error = self.manager.resume_password(uid, password)
