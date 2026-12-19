@@ -36,8 +36,11 @@ from jdlite import hosters as hosters_module  # noqa: E402
 from jdlite.hosters import (  # noqa: E402
     EXLOAD,
     TAKEFILE,
+    detect_page,
     hoster_for,
     inspect_link,
+    is_invalid_file,
+    is_premium_only,
     page_file_info,
     parse_forms,
     plaintext_captcha_code,
@@ -387,6 +390,238 @@ class XFSHost:
         return list(self.handler.posts)
 
 
+def _live_free_page(*, wait: int = 2, rand: str = "rand1",
+                    hcaptcha: bool = False, alert: str = "") -> bytes:
+    """Current ex-load free page shape: download2 form plus a timer template."""
+    captcha = (
+        '<script src="https://hcaptcha.com/1/api.js" async defer></script>\n'
+        '<div class="h-captcha" data-sitekey="921a0a87-96ee-4e1d-b8b4-dc3f8d5e92f5"></div>'
+        if hcaptcha else ""
+    )
+    alert_html = (f'<div class="alert alert-danger">\n  {alert}\n</div>'
+                  if alert else "")
+    return f"""<!doctype html>
+<html><body>
+<h1 class="fw-display fw-bold fs-3 mb-1">sample file.rar</h1>
+<span class="small-mono text-secondary">8 B</span>
+<span class="badge badge-soft-green rounded-pill px-2">Safe</span>
+{alert_html}
+<form name="F1" method="POST" action="">
+  <input type="hidden" name="op" value="download2">
+  <input type="hidden" name="id" value="aaaaaaaaaaaa">
+  <input type="hidden" name="rand" value="{rand}">
+  <input type="hidden" name="referer" value="">
+  <input type="hidden" name="method_free" value="">
+  <input type="hidden" name="method_premium" value="">
+  <div class="row g-3" id="dl-choice">
+    <button type="button" id="free-dl-trigger" class="btn btn-panel">Free Download</button>
+  </div>
+  <template id="dl-actual-template">
+    <button id="downloadbtn" class="btn btn-primary download-btn downloadbtn">
+      <div class="large fw-600">Create download link</div>
+      <div id="countdown" class="row align-items-center g-3" data-status="disabled">
+        <div class="large fw-600 countdown">
+          Wait <span id="seconds">
+              {wait}
+            </span>
+            seconds
+        </div>
+      </div>
+    </button>
+    <div class="mt-3">
+      {captcha}
+    </div>
+  </template>
+  <div id="dl-actual"></div>
+</form>
+</body></html>""".encode()
+
+
+LIVE_PREMIUM_PAGE = b"""<!doctype html>
+<html><body>
+<h1 class="fw-display fw-bold fs-3 mb-1">premium file.rar</h1>
+<span class="small-mono text-secondary">126.1 MB</span>
+<span class="badge badge-soft-amber rounded-pill px-2">
+  <i class="bi bi-star-fill me-1"></i>Premium Only</span>
+<div id="premium-msg" class="mt-4 mb-4 p-3 rounded-3">
+  <div class="fw-semibold">This file is available for
+    <span style="color:var(--amber);">Premium Users only</span>.</div>
+</div>
+<a href="https://ex-load.com/premium/" class="btn btn-grad">Become a Premium User now</a>
+</body></html>"""
+
+LIVE_INVALID_PAGE = b"""<!doctype html>
+<html><body>
+<div class="glass p-4 p-lg-5 text-center">
+  <h1 class="fw-display fw-bold fs-4 mt-3 mb-2">Error</h1>
+  <div class="text-secondary">File not valid</div>
+</div>
+</body></html>"""
+
+
+class LiveExLoadHandler(BaseHTTPRequestHandler):
+    """Current ex-load download2-only flow with a server-side timer check."""
+
+    payload = PAYLOAD
+    wait_seconds = 2
+    hcaptcha = False
+    premium = False
+    invalid = False
+    expire_first_post = False
+    force_skipped = False
+    page_alert = ""
+    rand_seq = 0
+    rand_times: dict[str, float] = {}
+    gets = 0
+    posts: list[dict[str, str]] = []
+    expired_once_done = False
+    hits: list[tuple[str, str]] = []
+
+    def log_message(self, *args):  # silence test output
+        pass
+
+    def _send(self, status: int, body: bytes = b"",
+              content_type: str = "text/html; charset=utf-8",
+              headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if body:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    @classmethod
+    def _issue_rand(cls) -> str:
+        cls.rand_seq += 1
+        rand = f"rand{cls.rand_seq}"
+        cls.rand_times[rand] = time.monotonic()
+        return rand
+
+    def _page(self) -> None:
+        cls = type(self)
+        cls.gets += 1
+        if cls.premium:
+            body = LIVE_PREMIUM_PAGE
+        elif cls.invalid:
+            body = LIVE_INVALID_PAGE
+        else:
+            body = _live_free_page(wait=cls.wait_seconds, rand=cls._issue_rand(),
+                                   hcaptcha=cls.hcaptcha, alert=cls.page_alert)
+        self._send(200, body, headers={"Set-Cookie": "xfss=ok; Path=/"})
+
+    def do_GET(self):  # noqa: N802
+        path = urlsplit(self.path).path
+        type(self).hits.append(("GET", path))
+        if path in ("/f/aaaaaaaaaaaa", "/f/aaaaaaaaaaaa/sample.rar"):
+            self._page()
+            return
+        if path.startswith("/premium"):
+            self._send(200, LIVE_PREMIUM_PAGE)
+            return
+        if path == "/dl/token/sample.rar":
+            self._send(200, type(self).payload,
+                       content_type="application/octet-stream")
+            return
+        self._send(404, b"not found")
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        fields = {name: values[-1] for name, values in
+                  parse_qs(raw, keep_blank_values=True).items()}
+        cls = type(self)
+        cls.posts.append(fields)
+        if fields.get("op") != "download2":
+            self._send(400, b"unknown op")
+            return
+        if cls.force_skipped:
+            self._send(200, _live_free_page(
+                wait=cls.wait_seconds, rand=cls._issue_rand(),
+                hcaptcha=cls.hcaptcha, alert="Skipped countdown"))
+            return
+        issued = cls.rand_times.get(fields.get("rand", ""))
+        if issued is None:
+            self._send(200, _live_free_page(
+                wait=cls.wait_seconds, rand=cls._issue_rand(),
+                hcaptcha=cls.hcaptcha, alert="Expired download session"))
+            return
+        if time.monotonic() - issued < cls.wait_seconds - 0.1:
+            self._send(200, _live_free_page(
+                wait=cls.wait_seconds, rand=cls._issue_rand(),
+                hcaptcha=cls.hcaptcha, alert="Skipped countdown"))
+            return
+        if cls.hcaptcha and not fields.get("h-captcha-response"):
+            self._send(302, b"", headers={"Location": "/premium/"})
+            return
+        if cls.expire_first_post and not cls.expired_once_done:
+            cls.expired_once_done = True
+            self._send(200, _live_free_page(
+                wait=cls.wait_seconds, rand=cls._issue_rand(),
+                hcaptcha=cls.hcaptcha, alert="Expired download session"))
+            return
+        self._send(200, b'<html><body><a href="/dl/token/sample.rar">'
+                        b"Download file</a></body></html>")
+
+
+class LiveExLoadHost:
+    """A local copy of the current ex-load page flow."""
+
+    def __init__(self, *, wait: int = 2, hcaptcha: bool = False,
+                 premium: bool = False, invalid: bool = False,
+                 expire_first_post: bool = False,
+                 force_skipped: bool = False, page_alert: str = "") -> None:
+        handler = type("LiveHandler", (LiveExLoadHandler,), {
+            "payload": PAYLOAD,
+            "wait_seconds": wait,
+            "hcaptcha": hcaptcha,
+            "premium": premium,
+            "invalid": invalid,
+            "expire_first_post": expire_first_post,
+            "force_skipped": force_skipped,
+            "page_alert": page_alert,
+            "rand_seq": 0,
+            "rand_times": {},
+            "gets": 0,
+            "posts": [],
+            "expired_once_done": False,
+            "hits": [],
+        })
+        self.handler = handler
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       daemon=True)
+
+    def __enter__(self) -> "LiveExLoadHost":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        return False
+
+    @property
+    def base(self) -> str:
+        host, port = self.httpd.server_address
+        return f"http://{host}:{port}"
+
+    def url(self, path: str) -> str:
+        return self.base + path
+
+    @property
+    def page(self) -> str:
+        return self.url("/f/aaaaaaaaaaaa/sample.rar")
+
+    @property
+    def posts(self) -> list[dict[str, str]]:
+        return list(self.handler.posts)
+
+
 class RegistryTest(unittest.TestCase):
     def test_takefile_domains_and_url_shapes(self):
         urls = (
@@ -472,6 +707,150 @@ class PageParsingTest(unittest.TestCase):
         chosen = hosters_module._download2_form(forms)
         self.assertIsNotNone(chosen)
         self.assertEqual(chosen.get("op"), "download2")
+
+
+class LivePageDetectionTest(unittest.TestCase):
+    def test_live_page_name_size_and_timer_are_read(self):
+        page = _live_free_page(wait=30, rand="abc")
+        self.assertEqual(page_file_info(page.decode()),
+                         ("sample file.rar", len(PAYLOAD)))
+        self.assertEqual(wait_seconds(page.decode()), 30)
+        self.assertEqual(detect_page(page.decode(), url="https://ex-load.com/abc"),
+                         hosters_module.PageSituation(
+                             "countdown", "30 s countdown", 30))
+
+    def test_premium_only_message_across_markup_is_detected(self):
+        self.assertTrue(is_premium_only(LIVE_PREMIUM_PAGE.decode()))
+        self.assertFalse(is_premium_only(_live_free_page().decode()))
+        self.assertEqual(
+            page_file_info(LIVE_PREMIUM_PAGE.decode()),
+            ("premium file.rar", int(126.1 * 1024 ** 2)))
+        situation = detect_page(
+            LIVE_PREMIUM_PAGE.decode(), url="https://ex-load.com/premium-file")
+        self.assertEqual(situation.kind, "premium")
+        self.assertEqual(situation.message, "premium only")
+
+    def test_invalid_file_and_error_cards_are_detected(self):
+        self.assertTrue(is_invalid_file(LIVE_INVALID_PAGE.decode()))
+        situation = detect_page(
+            LIVE_INVALID_PAGE.decode(), url="https://ex-load.com/bad")
+        self.assertEqual(situation.kind, "invalid")
+        self.assertEqual(situation.message, "file not valid")
+        no_file = (
+            "<html><body><h1>Error</h1>"
+            "<div class=\"text-secondary\">No such file</div></body></html>")
+        self.assertEqual(detect_page(no_file).kind, "offline")
+        self.assertEqual(detect_page(no_file).message, "no such file")
+
+    def test_session_limit_and_server_errors_are_detected(self):
+        expired = detect_page(_live_free_page(
+            alert="Expired download session").decode())
+        self.assertEqual((expired.kind, expired.message),
+                         ("expired", "expired download session"))
+        skipped = detect_page(_live_free_page(
+            alert="Skipped countdown").decode())
+        self.assertEqual((skipped.kind, skipped.message),
+                         ("error", "countdown skipped"))
+        limit = detect_page(
+            "<div class='alert alert-danger'>You have to wait 24 hours "
+            "between downloads</div>")
+        self.assertEqual(limit.kind, "limit")
+        self.assertIn("24 hours", limit.message)
+        error = detect_page(
+            "<div class='alert alert-danger'>Error happened when generating "
+            "Download Link</div>")
+        self.assertEqual((error.kind, error.message),
+                         ("error", "download link generation failed"))
+
+    def test_inspect_link_reports_live_premium_invalid_and_timer_states(self):
+        with LiveExLoadHost(premium=True) as server:
+            info = inspect_link(EXLOAD, server.page, timeout=5)
+            self.assertIs(info.online, True)
+            self.assertEqual(info.comment, "premium only")
+            self.assertEqual(info.name, "premium file.rar")
+        with LiveExLoadHost(invalid=True) as server:
+            info = inspect_link(EXLOAD, server.page, timeout=5)
+            self.assertIs(info.online, False)
+            self.assertEqual(info.comment, "file not valid")
+        with LiveExLoadHost(wait=2, hcaptcha=True) as server:
+            info = inspect_link(EXLOAD, server.page, timeout=5)
+            self.assertIs(info.online, True)
+            self.assertEqual(info.comment, "countdown 2 s · hCaptcha required")
+        for alert, expected in (
+                ("Expired download session", "expired download session"),
+                ("You have to wait 24 hours between downloads",
+                 "You have to wait 24 hours")):
+            with self.subTest(alert=alert), \
+                    LiveExLoadHost(wait=0, page_alert=alert) as server:
+                info = inspect_link(EXLOAD, server.page, timeout=5)
+                self.assertIsNone(info.online,
+                                  "a 200 error page must not look online")
+                self.assertIn(expected, info.comment)
+
+
+class LiveExLoadFlowTest(unittest.TestCase):
+    def test_download2_only_page_waits_then_resolves(self):
+        with LiveExLoadHost(wait=1) as server:
+            started = time.monotonic()
+            resolved = resolve_link(EXLOAD, server.page, timeout=5)
+            self.assertGreaterEqual(time.monotonic() - started, 0.9)
+            self.assertEqual(resolved.url, server.url("/dl/token/sample.rar"))
+            self.assertEqual(resolved.name, "sample file.rar")
+            self.assertEqual(resolved.size, len(PAYLOAD))
+            self.assertEqual([post.get("op") for post in server.posts],
+                             ["download2"])
+
+    def test_hcaptcha_page_opens_the_hand_off_without_posting(self):
+        with LiveExLoadHost(wait=1, hcaptcha=True) as server:
+            with self.assertRaises(JobChallenge) as caught:
+                resolve_link(EXLOAD, server.page, timeout=5)
+            self.assertEqual(caught.exception.provider, "hCaptcha")
+            self.assertEqual(server.posts, [],
+                             "the download2 form must not be submitted without a captcha token")
+
+    def test_hcaptcha_token_is_posted_and_resolves(self):
+        with LiveExLoadHost(wait=0, hcaptcha=True) as server:
+            resolved = resolve_link(EXLOAD, server.page, timeout=5,
+                                    captcha_token="hcaptcha-token-123")
+            self.assertEqual(resolved.url, server.url("/dl/token/sample.rar"))
+            self.assertEqual(len(server.posts), 1)
+            self.assertEqual(server.posts[0].get("h-captcha-response"),
+                             "hcaptcha-token-123")
+
+    def test_premium_and_invalid_pages_fail_with_clear_errors(self):
+        with LiveExLoadHost(premium=True) as server:
+            with self.assertRaises(JobError) as caught:
+                resolve_link(EXLOAD, server.page, timeout=5)
+            self.assertIn("premium users only", str(caught.exception).lower())
+        with LiveExLoadHost(invalid=True) as server:
+            with self.assertRaises(JobError) as caught:
+                resolve_link(EXLOAD, server.page, timeout=5)
+            self.assertIn("file not valid", str(caught.exception).lower())
+
+    def test_expired_session_reloads_the_page_and_succeeds(self):
+        events: list[tuple[str, dict]] = []
+
+        def emit(kind: str, **payload) -> None:
+            events.append((kind, payload))
+
+        with LiveExLoadHost(wait=0, expire_first_post=True) as server:
+            resolved = resolve_link(EXLOAD, server.page, timeout=5,
+                                    emit=emit)
+            self.assertEqual(resolved.url, server.url("/dl/token/sample.rar"))
+            self.assertEqual(server.handler.gets, 2)
+            self.assertEqual([post.get("op") for post in server.posts],
+                             ["download2", "download2"])
+            logs = [payload.get("message", "") for kind, payload in events
+                    if kind == "log"]
+            self.assertTrue(any("reloading" in message for message in logs),
+                            logs)
+
+    def test_skipped_countdown_is_reported_not_looped(self):
+        with LiveExLoadHost(wait=0, force_skipped=True) as server:
+            with self.assertRaises(JobError) as caught:
+                resolve_link(EXLOAD, server.page, timeout=5)
+            self.assertIn("countdown skipped", str(caught.exception).lower())
+            self.assertEqual(len(server.posts), 1)
 
 
 class XFSFlowTest(unittest.TestCase):
@@ -684,6 +1063,34 @@ class AnalyzerTest(unittest.TestCase):
             self.assertNotIn(server.url("/other.html"), links)
 
 
+class ScriptAnalyzerTest(unittest.TestCase):
+    def test_linkcrawler_exload_script_routes_match_to_the_hoster(self):
+        events: list[tuple[str, dict]] = []
+        lock = threading.Lock()
+
+        def emit(kind: str, **payload) -> None:
+            with lock:
+                events.append((kind, payload))
+
+        with tempfile.TemporaryDirectory() as tmp, LiveExLoadHost(wait=0) as server:
+            settings = Settings(download_dir=tmp)
+            settings.crawler_rules = [{
+                "enabled": True, "name": "Ex-Load test script",
+                "pattern": r"^http://127\.0\.0\.1:\d+/f/aaaaaaaaaaaa",
+                "script": "exload",
+            }]
+            accounts = AccountStore(Path(tmp) / "accounts.json")
+            analyzer = Analyzer(settings, accounts, emit)
+            with mock.patch("jdlite.extractor.hoster_for", return_value=None):
+                analyzer.run([server.page])
+            links = [payload["candidate"] for kind, payload in events
+                     if kind == "link"]
+            self.assertEqual(len(links), 1)
+            self.assertEqual(links[0].name, "sample file.rar")
+            self.assertEqual(links[0].meta.get("hoster"), "exload")
+            self.assertEqual(links[0].comment, "")
+
+
 class ManagerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -737,6 +1144,39 @@ class ManagerTest(unittest.TestCase):
                        label="the resolved download")
             self.assertEqual(Path(link.path).read_bytes(), PAYLOAD)
             self.assertEqual(len(server.posts), 2)
+
+    def test_captcha_token_hand_off_resumes_and_stays_in_memory(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                LiveExLoadHost(wait=0, hcaptcha=True) as server, \
+                self._manager(tmp) as manager:
+            package = manager.add_package("TokenHandoff")
+            link = manager.add_link(
+                package, url=server.page, name="sample file.rar",
+                engine="http", meta={"hoster": "exload"})
+            self.assertIsNotNone(link)
+            manager.start_all()
+            self._wait(manager, lambda: link.state == State.CHALLENGE,
+                       label="the hCaptcha hand-off")
+            queue = manager.captcha_queue()
+            self.assertEqual(len(queue), 1)
+            self.assertEqual(queue[0].provider, "hCaptcha")
+            self.assertEqual(server.posts, [],
+                             "the download2 form ran before a token arrived")
+            self.assertTrue(manager.resume_challenge(
+                link.uid, "h-captcha-response="))
+            error = manager.resume_challenge(
+                link.uid, "h-captcha-response=solved-token-123")
+            self.assertEqual(error, "")
+            self._wait(manager, lambda: link.state == State.FINISHED,
+                       label="the token download")
+            self.assertEqual(Path(link.path).read_bytes(), PAYLOAD)
+            self.assertEqual(server.posts[-1].get("h-captcha-response"),
+                             "solved-token-123")
+            self.assertNotIn(link.uid, manager._link_captcha_tokens,
+                             "the token outlived the download")
+            stored = manager._store_path().read_text(encoding="utf-8")
+            self.assertNotIn("solved-token-123", stored,
+                             "a captcha token reached downloads.json")
 
     def test_captcha_challenge_uses_the_browser_hand_off(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -846,6 +1286,7 @@ class HandoffPanelTest(unittest.TestCase):
             self.app.processEvents()
             self.assertTrue(panel.password_row.isVisible())
             self.assertTrue(panel.session.isHidden())
+            self.assertTrue(panel.token_row.isHidden())
             self.assertTrue(panel.resume_button.isHidden())
             sent: list[tuple[str, str]] = []
             panel.passwordRequested.connect(
@@ -858,6 +1299,40 @@ class HandoffPanelTest(unittest.TestCase):
             self.app.processEvents()
             self.assertTrue(panel.password_row.isHidden())
             self.assertTrue(panel.session.isVisible())
+        finally:
+            panel.hide()
+            panel.deleteLater()
+            self.app.processEvents()
+
+    def test_captcha_token_field_emits_token_with_or_without_cookies(self):
+        panel = CaptchaPanel({"negative": "#ff0000", "positive": "#00ff00"})
+        try:
+            panel.set_challenges([CaptchaEntry(
+                uid="u1", name="file.rar", url="https://ex-load.com/abc",
+                reason="Ex-Load: hCaptcha required", provider="hCaptcha",
+                detected=time.time())])
+            panel.show()
+            self.app.processEvents()
+            self.assertTrue(panel.token_row.isVisible())
+            self.assertIn("h-captcha-response", panel.token_edit.placeholderText())
+            sent: list[tuple[str, str]] = []
+            panel.resumeRequested.connect(
+                lambda uid, value: sent.append((uid, value)))
+            panel.token_edit.setText("token-1")
+            panel.resume_button.click()
+            self.assertEqual(sent[-1], ("u1", "h-captcha-response=token-1"))
+            panel.session.setPlainText("session=passed")
+            panel.token_edit.setText("token-2")
+            panel.resume_button.click()
+            self.assertEqual(sent[-1],
+                             ("u1", "session=passed\nh-captcha-response=token-2"))
+            panel.set_challenges([CaptchaEntry(
+                uid="u2", name="other.rar", url="https://example.com/a",
+                reason="Cloudflare browser check", provider="Cloudflare",
+                detected=time.time())])
+            self.app.processEvents()
+            self.assertTrue(panel.token_row.isHidden())
+            self.assertEqual(panel.token_edit.text(), "")
         finally:
             panel.hide()
             panel.deleteLater()

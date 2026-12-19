@@ -15,9 +15,10 @@ from urllib.parse import urlsplit
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .accounts import AccountStore, auth_headers_for
+from .agent_log import AgentLog
 from .archive import (extract_archive, is_archive, is_first_volume, set_name,
                      volume_key)
-from .captcha import merge_entries, parse_session
+from .captcha import merge_entries, parse_challenge_input
 from .config import ACCOUNTS_FILE, DOWNLOADS_FILE, Settings, config_dir
 from .destinations import (effective_folder as effective_destination,
                            resolve_folder)
@@ -375,11 +376,13 @@ class DownloadManager(QObject):
     challengeOpened = pyqtSignal(str)
 
     def __init__(self, settings: Settings, accounts: AccountStore,
-                 stats: StatsTracker, parent: QObject | None = None) -> None:
+                 stats: StatsTracker, parent: QObject | None = None,
+                 agent_log: AgentLog | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
         self.accounts = accounts
         self.stats = stats
+        self.agent_log = agent_log
 
         self.packages: list[Package] = []
         self._index: dict[str, tuple[Package, Link]] = {}
@@ -410,6 +413,9 @@ class DownloadManager(QObject):
         #: File passwords entered through the hand-off queue.  Memory only:
         #: downloads.json must never contain a password.
         self._link_passwords: dict[str, str] = {}
+        #: Solved captcha widget tokens from the hand-off queue. Memory only:
+        #: downloads.json must never contain a token.
+        self._link_captcha_tokens: dict[str, str] = {}
         #: Captcha/password hand-off queue, oldest detection first when queried.
         self._challenges: dict[str, CaptchaEntry] = {}
         #: Installed by the window; absence keeps headless runs from opening a
@@ -665,6 +671,8 @@ class DownloadManager(QObject):
         link.error = reason
         link.speed = 0.0
         link.connections = 0
+        # A new challenge makes any earlier widget token stale.
+        self._link_captcha_tokens.pop(link.uid, None)
         link.meta["challenge"] = {
             "reason": reason,
             "provider": provider,
@@ -757,11 +765,11 @@ class DownloadManager(QObject):
         self.open_challenge(head.uid)
 
     def resume_challenge(self, uid: str, session: str) -> str:
-        """Import a pasted browser session for a challenged link and resume it.
+        """Import cookies and/or a captcha token for a challenged link.
 
         Returns an empty string on success, or a user-facing reason why the
-        session could not be used.  The cookies stay in memory for this link
-        and are never written to ``downloads.json``.
+        hand-off input could not be used.  Cookies and widget tokens stay in
+        memory for this link and are never written to ``downloads.json``.
         """
         found = self._index.get(uid)
         if found is None:
@@ -772,11 +780,15 @@ class DownloadManager(QObject):
         entry = self._challenges[uid]
         if entry.kind == "password":
             return "Enter the file password, not session cookies."
-        entries, error = parse_session(session, entry.url or link.url)
+        entries, token, error = parse_challenge_input(
+            session, entry.url or link.url)
         if error:
             return error
-        self._link_cookies[uid] = merge_entries(
-            self._link_cookies.get(uid, []), entries)
+        if entries:
+            self._link_cookies[uid] = merge_entries(
+                self._link_cookies.get(uid, []), entries)
+        if token:
+            self._link_captcha_tokens[uid] = token
         self._challenges.pop(uid, None)
         link.meta.pop("challenge", None)
         link.error = ""
@@ -787,10 +799,14 @@ class DownloadManager(QObject):
         self._dirty = True
         self.linkUpdated.emit(uid)
         self.packageUpdated.emit(package.uid)
-        self.logMessage.emit(
-            "info",
-            f"{link.name}: imported {len(entries)} session cookie(s); resuming",
-        )
+        if token and entries:
+            detail = (f"imported {len(entries)} session cookie(s) and a "
+                      "captcha token; resuming")
+        elif token:
+            detail = "captcha token entered; resuming"
+        else:
+            detail = f"imported {len(entries)} session cookie(s); resuming"
+        self.logMessage.emit("info", f"{link.name}: {detail}")
         self.challengesChanged.emit()
         self.save()
         self._open_head_challenge()
@@ -842,6 +858,7 @@ class DownloadManager(QObject):
         package, link = found
         entry = self._challenges.pop(uid)
         self._link_passwords.pop(uid, None)
+        self._link_captcha_tokens.pop(uid, None)
         link.meta.pop("challenge", None)
         link.state = State.FAILED
         password = entry.kind == "password"
@@ -1577,6 +1594,7 @@ class DownloadManager(QObject):
                 affected_sets.append((Path(link.path).parent, key))
             self._link_cookies.pop(uid, None)
             self._link_passwords.pop(uid, None)
+            self._link_captcha_tokens.pop(uid, None)
             self._deferred_retarget.discard(uid)
             if not self._deferred_retarget:
                 self._deferred_scope = None
@@ -2066,6 +2084,11 @@ class DownloadManager(QObject):
                     link.comment = ((link.comment + "  ") if link.comment
                                     else "") + EXTRACTION_FAILED
                 self.logMessage.emit("warning", f"Extraction failed for {link.name}: {message}")
+                self._report_failure(
+                    message or "extraction failed", code="extraction_failed",
+                    link_uid=link.uid,
+                    details={"name": link.name, "path": link.path},
+                )
                 if self.settings.notify:
                     self.notification.emit("Extraction failed",
                                            f"{link.name}: {message}")
@@ -2250,6 +2273,7 @@ class DownloadManager(QObject):
             username=account.username if account else "",
             password=account.password if account else "",
             link_password=self._link_passwords.get(link.uid, ""),
+            captcha_token=self._link_captcha_tokens.get(link.uid, ""),
             format_selector=str(quality.get("format") or ""),
             container=str(quality.get("container") or ""),
             hoster=hoster_key,
@@ -2272,6 +2296,10 @@ class DownloadManager(QObject):
         except OSError as exc:
             link.state = State.FAILED
             link.error = f"cannot create folder: {exc}"
+            self._report_failure(
+                link.error, code="folder_error", link_uid=link.uid,
+                details={"name": link.name, "path": str(dest), "url": link.url},
+            )
             self.linkUpdated.emit(link.uid)
             return
         link.state = State.ACTIVE
@@ -2367,6 +2395,7 @@ class DownloadManager(QObject):
         # failed link keeps it for an explicit retry.
         self._link_cookies.pop(link.uid, None)
         self._link_passwords.pop(link.uid, None)
+        self._link_captcha_tokens.pop(link.uid, None)
         link.downloaded = int(size or 0)
         link.size = max(int(size or 0), link.size or 0)
         link.finished = time.time()
@@ -2392,6 +2421,24 @@ class DownloadManager(QObject):
         if not owed:
             self._announce_completion(package)
 
+    def _report_failure(self, message: str, *, code: str, link_uid: str = "",
+                        plugin: str = "", details: dict | None = None) -> None:
+        """Record a terminal failure in the structured agent log, if enabled."""
+        if self.agent_log is None:
+            return
+        try:
+            if plugin:
+                self.agent_log.report_plugin_failure(
+                    plugin, message, code=code, details=details,
+                    link_uid=link_uid)
+            else:
+                self.agent_log.report(
+                    message, level="error", origin="app", code=code,
+                    details=details, link_uid=link_uid)
+        except Exception:
+            log.warning("could not record a failure in the agent log",
+                        exc_info=True)
+
     def _on_failed(self, package: Package, link: Link, message: str, *,
                    wrong_password: bool = False) -> None:
         # Never clean temp data here: a failed job may resume from it, and the
@@ -2405,6 +2452,9 @@ class DownloadManager(QObject):
             # A retry with the same rejected password cannot succeed.  Drop it
             # so a later Start asks for the password again.
             self._link_passwords.pop(link.uid, None)
+        # Widget tokens are one-use; a failed attempt must park the link again
+        # instead of repeating a stale response.
+        self._link_captcha_tokens.pop(link.uid, None)
         permanent = wrong_password or any(marker in message for marker in
                         ("HTTP 404", "HTTP 410", "HTTP 403", "HTTP 401", "not available",
                          "yt-dlp: ERROR: Unsupported URL", "not installed"))
@@ -2418,6 +2468,15 @@ class DownloadManager(QObject):
             self.stats.add_failure()
             self._error_streak += 1
             self.logMessage.emit("error", f"{link.name}: {message}")
+            self._report_failure(
+                message, code="download_failed", link_uid=link.uid,
+                plugin=self._hoster_key(link),
+                details={
+                    "name": link.name, "url": link.url, "host": link.host,
+                    "engine": link.engine, "attempts": attempts,
+                    "wrong_password": bool(wrong_password),
+                },
+            )
             if self.settings.notify:
                 self.notification.emit("Download failed", f"{link.name}: {message}")
                 self._notified_failures.add(link.uid)

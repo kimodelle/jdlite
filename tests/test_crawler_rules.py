@@ -33,9 +33,11 @@ from jdlite.crawler_rules import (  # noqa: E402
     MAX_PATTERN,
     MAX_REPLACE,
     MAX_RULES,
+    SITE_SCRIPTS,
     CrawlerRule,
     CrawlerRules,
     RuleFileError,
+    builtin_script_rule,
     export_rules_json,
     import_rules_json,
     parse_headers,
@@ -77,6 +79,57 @@ class CrawlerRuleTest(unittest.TestCase):
         self.assertEqual(compiled.apply("https://example.com/old/a.bin").url,
                          "https://example.com/new/a.bin")
         self.assertIn("replacement", CrawlerRule(pattern="example").error())
+
+    def test_builtin_exload_script_rule_roundtrip_and_matching(self):
+        self.assertIn("exload", SITE_SCRIPTS)
+        rule = builtin_script_rule("exload")
+        self.assertIsNotNone(rule)
+        self.assertEqual(rule.name, "Ex-Load download script")
+        self.assertEqual(rule.script, "exload")
+        self.assertEqual(rule.replace, "")
+        self.assertEqual(rule.headers, {})
+        self.assertEqual(rule.error(), "")
+        self.assertIsNone(builtin_script_rule("missing"))
+        self.assertEqual(CrawlerRule.from_dict(rule.to_dict()), rule)
+        self.assertEqual(import_rules_json(export_rules_json([rule])).rules,
+                         [rule])
+
+        compiled = CrawlerRules([rule.to_dict()])
+        self.assertEqual(len(compiled.rules), 1,
+                         "a script-only rule must not be skipped")
+        for url in (
+                "https://ex-load.com/dejrtjgrisxv",
+                "https://www.ex-load.com/snljuq9p89ew",
+                "https://cdn.ex-load.com/dejrtjgrisxv",
+                "https://ex-load.com/d/1oei4f177hyq",
+                "https://ex-load.com/d/abc123XYZ",
+                "https://ex-load.com/dl?id=1oei4f177hyq&op=download1&referer=",
+                "https://ex-load.com/dl/?op=download1&id=1oei4f177hyq",
+                "https://ex-load.com/7jhq7zlh7tlu/I-III.rar.html"):
+            hit = compiled.apply(url)
+            self.assertEqual(hit.url, url)
+            self.assertEqual(hit.rule, "Ex-Load download script")
+            self.assertEqual(hit.script, "exload")
+        for url in (
+                "https://ex-load.com/",
+                "https://ex-load.com/premium/",
+                "https://ex-load.com/login",
+                "https://ex-load.com/terms",
+                "https://other.example/dejrtjgrisxv"):
+            self.assertEqual(compiled.apply(url).script, "", url)
+
+    def test_unknown_script_is_rejected_and_imported_rules_skip_it(self):
+        rule = CrawlerRule(name="Bad script", pattern="example",
+                           script="does-not-exist")
+        self.assertIn("Unknown built-in script", rule.error())
+        self.assertEqual(CrawlerRules([rule.to_dict()]).rules, [])
+        imported = import_rules_json(json.dumps([rule.to_dict(), {
+            "name": "Plain rewrite", "pattern": "example",
+            "replace": "/new/",
+        }]))
+        self.assertEqual([item.name for item in imported.rules], ["Plain rewrite"])
+        self.assertTrue(any("Unknown built-in script" in problem
+                            for problem in imported.problems))
 
     def test_first_enabled_match_wins(self):
         rules = CrawlerRules([
@@ -354,6 +407,77 @@ class CrawlerRuleTest(unittest.TestCase):
             self.assertEqual(dialog.rules()[1]["name"], "Second updated")
         finally:
             dialog.deleteLater()
+
+    def test_script_editor_and_add_script_preset(self):
+        app = QApplication.instance() or QApplication([])
+        rule = builtin_script_rule("exload")
+        editor = CrawlerRuleEditDialog(rule)
+        try:
+            self.assertEqual(editor.script.currentData(), "exload")
+            self.assertEqual(editor.rule(), rule)
+        finally:
+            editor.deleteLater()
+
+        custom = CrawlerRuleEditDialog(CrawlerRule(
+            name="Custom ex-load rule", pattern=r"^https://mirror\.example/"))
+        try:
+            self.assertEqual(custom.script.currentData(), "")
+            index = custom.script.findData("exload")
+            self.assertGreater(index, 0)
+            custom.script.setCurrentIndex(index)
+            custom.headers.setPlainText("Referer: https://ex-load.com/")
+            edited = custom.rule()
+            self.assertEqual(edited.script, "exload")
+            self.assertEqual(edited.headers, {"Referer": "https://ex-load.com/"})
+            self.assertEqual(edited.error(), "")
+        finally:
+            custom.deleteLater()
+
+        dialog = CrawlerRulesDialog([])
+        try:
+            self.assertIsNotNone(dialog.add_script_button.menu())
+            labels = [action.text() for action in
+                      dialog.add_script_button.menu().actions()]
+            self.assertIn("Ex-Load download script", labels)
+            dialog.add_builtin_script("exload")
+            rules = dialog.rules()
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(rules[0]["script"], "exload")
+            self.assertEqual(rules[0]["name"], "Ex-Load download script")
+            self.assertEqual(dialog.table.item(0, 4).text(),
+                             "Ex-Load download script")
+            self.assertEqual(dialog.table.rowCount(), 1)
+
+            dialog.add_builtin_script("exload")
+            self.assertEqual(len(dialog.rules()), 1,
+                             "an enabled script rule is not added twice")
+            self.assertIn("already in the list", dialog.status_label.text())
+        finally:
+            dialog.deleteLater()
+
+        disabled = CrawlerRule(name="Ex-Load download script",
+                               pattern=rule.pattern, enabled=False,
+                               script="exload")
+        dialog = CrawlerRulesDialog([disabled.to_dict()])
+        try:
+            dialog.add_builtin_script("exload")
+            self.assertEqual(len(dialog.rules()), 2,
+                             "a disabled preset may be added again")
+            self.assertEqual(dialog.rules()[1]["enabled"], True)
+        finally:
+            dialog.deleteLater()
+
+        full = CrawlerRulesDialog([CrawlerRule(
+            name=f"Rule {i}", pattern="example",
+            headers={"X": "1"}).to_dict() for i in range(MAX_RULES)])
+        try:
+            with mock.patch(
+                    "jdlite.ui.crawler_rules_dialog.QMessageBox.information") as info:
+                full.add_builtin_script("exload")
+            info.assert_called_once()
+            self.assertEqual(len(full.rules()), MAX_RULES)
+        finally:
+            full.deleteLater()
 
     def test_rule_import_and_export_buttons_use_json_files(self):
         app = QApplication.instance() or QApplication([])

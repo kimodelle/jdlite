@@ -186,6 +186,7 @@ class HttpJob(JobBase):
             proxy=self.options.proxy,
             cookies=self.cookies,
             password=self.options.link_password,
+            captcha_token=self.options.captcha_token,
             stop=self.stop,
             cancelled=self.cancelled,
             paused=lambda: self.pause_intent,

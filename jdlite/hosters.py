@@ -11,9 +11,11 @@ page flow a free (anonymous) download needs:
 * wait the countdown and submit the confirm form (``op=download2``),
 * read the direct URL from the redirect, an anchor or the page markup.
 
-JDLite does not solve image/reCAPTCHA challenges.  Such a page raises
-:class:`JobChallenge`, so the existing browser hand-off parks the link and
-imports the session cookies after the user solves it.  Premium logins are not
+JDLite does not solve captcha images or browser widgets.  Such a page raises
+:class:`JobChallenge`, so the browser hand-off parks the link; after the user
+solves it, pasted session cookies and/or a widget response token
+(``h-captcha-response``, ``g-recaptcha-response`` or
+``cf-turnstile-response``) let the flow continue.  Premium logins are not
 implemented; only the anonymous free flow is copied.
 """
 from __future__ import annotations
@@ -28,7 +30,8 @@ from html.parser import HTMLParser
 from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
-from .captcha import classify_document, classify_headers
+from .captcha import (captcha_response_field, classify_document,
+                      classify_headers)
 from .engines import (JobCancelled, JobChallenge, JobError, JobPassword,
                       JobPasswordRejected, JobStopped)
 from .net import CookieStore, HttpError, http_open
@@ -202,6 +205,7 @@ _NAME_PATTERNS = (
     re.compile(r"""<h2>\s*Download\s+File\s*(?:<(?:span|b)[^>]*>)?\s*(.+?)\s*</(?:span|b|h2)>""",
                re.I | re.S),
     re.compile(r"""<h4[^>]*>\s*Download\s+([^<]*?)\s*</h\d>""", re.I),
+    re.compile(r"""<h1[^>]*>\s*([^<>]{1,200}?)\s*</h1>""", re.I | re.S),
     re.compile(r"""Filename:?\s*(?:<[^>]+>\s*)+?([^<>"']+)""", re.I),
 )
 _SIZE_BYTES_RE = re.compile(
@@ -214,25 +218,96 @@ _SIZE_TEXT_RE = re.compile(
 _SIZE_CLASS_RE = re.compile(
     r"""class=["'][^"']*(?:file)?size[^"']*["'][^>]*>\s*([0-9][0-9.,]*\s*(?:TB|GB|MB|KB|B))\b""",
     re.I)
+_SIZE_SMALL_RE = re.compile(
+    r"""class=["'][^"']*small-mono[^"']*["'][^>]*>\s*([0-9][0-9.,]*\s*(?:TB|GB|MB|KB|B))\b""",
+    re.I)
+_SIZE_LABEL_RE = re.compile(
+    r"""\bsize\s*:?\s*(?:</?[^>]+>\s*)*([0-9][0-9.,]*\s*(?:TB|GB|MB|KB|B))\b""",
+    re.I)
 _SIZE_SHAREBOX_RE = re.compile(
     r"""([0-9][0-9.,]*\s*(?:TB|GB|MB|KB|B))(?:\s*\[/URL\]|\s*</a>)""", re.I)
 _SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3,
                "TB": 1024 ** 4}
 _OFFLINE_RE = re.compile(
-    r"file\s+not\s+found"
-    r"|file\s+(?:was|has\s+been)\s+deleted"
-    r"|could\s+not\s+be\s+found"
-    r"|file\s+(?:has\s+)?expired"
-    r"|no\s+such\s+file",
+    r"\bfile\s+not\s+found\b"
+    r"|\bno\s+such\s+file\b"
+    r"|\bfile\s+(?:was|has\s+been)\s+(?:deleted|removed)\b"
+    r"|\bfile\s+(?:has\s+)?expired\b"
+    r"|\bcould\s+not\s+be\s+found\b"
+    r"|\bfile\s+(?:is\s+)?no\s+longer\s+(?:available|exists)\b"
+    r"|\bthe\s+file\s+you\s+were\s+looking\s+for\s+could\s+not\s+be\s+found\b",
+    re.I)
+_INVALID_FILE_RE = re.compile(
+    r"\bfile\s+(?:is\s+)?not\s+valid\b"
+    r"|\bnot\s+a\s+valid\s+file\b"
+    r"|\binvalid\s+file\b"
+    r"|\bfile\s+(?:is\s+)?invalid\b"
+    r"|\bfile\s+(?:id|link|code)\s+(?:is\s+)?(?:not\s+valid|invalid)\b",
     re.I)
 _PAID_RE = re.compile(
+    r"\bthis\s+file\s+is\s+(?:available\s+)?(?:only\s+)?for\s+premium\s+users?\s+only\b"
+    r"|\bavailable\s+for\s+premium\s+users?\s+only\b"
+    r"|\bthis\s+file\s+is\s+(?:only\s+)?for\s+premium(?:\s+users?)?\b"
+    r"|\bavailable\s+only\s+for\s+premium\s+(?:members?|users?)\b"
+    r"|\bfile\s+is\s+available\s+only\s+for\s+premium\s+users?\b"
+    r"|\bthis\s+video\s+is\s+available\s+for\s+premium\s+users?\s+only\b"
+    r"|\bthis\s+file\s+(?:can|can\s+only|only\s+can)\s+be\s+downloaded\s+by\s+premium\b"
+    r"|\byou\s+can\s+download\s+files\s+up\s+to\b.{0,100}\bonly\b"
+    r"|\bthe\s+file\s+you\s+requested\s+reached\s+max\s+downloads\s+limit\s+for\s+free\s+users\b"
+    r"|\bthis\s+file\s+reached\s+max\s+downloads\s+limit\b"
+    r"|\bupgrade\s+your\s+account\s+to\s+download\s+(?:larger|bigger)\s+files\b",
+    re.I)
+_PAID_RAW_RE = re.compile(
     r"""class=["'][^"']*\bprice\b[^"']*["']"""
-    r"|available\s+for\s+premium\s+users?\s+only"
-    r"|this\s+file\s+is\s+(?:only\s+)?for\s+premium",
+    r"""|>\s*Premium\s+Only\s*<""",
+    re.I)
+_EXPIRED_SESSION_RE = re.compile(
+    r"\bexpired\s+download\s+session\b|\bdownload\s+session\s+(?:has\s+)?expired\b"
+    r"|\bsession\s+expired\b",
+    re.I)
+_LIMIT_RE = re.compile(
+    r"\byou\s+have\s+to\s+wait\b[^.!\n]{0,100}"
+    r"|\byou\s+have\s+reached\s+the\s+(?:download(?:-|\s+)?limit|maximum\s+limit)\b[^.!\n]{0,100}"
+    r"|\bdownload\s+limit\s+reached\b[^.!\n]{0,100}"
+    r"|\byou(?:'re|\s+are)\s+using\s+all\s+download\s+slots\b[^.!\n]{0,100}",
     re.I)
 _ERROR_BOX_RE = re.compile(
-    r"""<(?:div|p)[^>]*class=["'][^"']*(?:err|error|alert|msgp-card)[^"']*["'][^>]*>(.*?)</(?:div|p)>""",
+    r"""<(?:div|p|span)[^>]*class=["'][^"']*(?:\berr\b|error|alert-danger|alert-warning|msgp-card|invalid-feedback)[^"']*["'][^>]*>(.*?)</(?:div|p|span)>""",
     re.I | re.S)
+_ERROR_CARD_RE = re.compile(
+    r"""<h1[^>]*>\s*Error\s*</h1>\s*(?:<[^>]+>\s*)*([^<]{1,240})""",
+    re.I | re.S)
+_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style|noscript)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+def _visible_text(text: str) -> str:
+    """Strip markup, scripts and styles so messages match across tags."""
+    cleaned = _HTML_COMMENT_RE.sub(" ", text or "")
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", html_module.unescape(cleaned)).strip()
+
+
+def is_premium_only(text: str) -> bool:
+    """True for a file page that offers only a paid/premium download."""
+    return bool(_PAID_RAW_RE.search(text or "")
+                or _PAID_RE.search(_visible_text(text)))
+
+
+def is_invalid_file(text: str) -> bool:
+    """True for a page that says the file/link is not valid."""
+    return _INVALID_FILE_RE.search(_visible_text(text)) is not None
+
+
+@dataclass(frozen=True)
+class PageSituation:
+    """What a file-host page says at this step of the free flow."""
+
+    kind: str = "ok"
+    message: str = ""
+    wait_seconds: int = 0
 
 
 def _plausible_filename(value: str) -> bool:
@@ -292,7 +367,8 @@ def page_file_info(text: str) -> tuple[str, int | None]:
             if size:
                 break
     if not size:
-        for pattern in (_SIZE_TEXT_RE, _SIZE_CLASS_RE, _SIZE_SHAREBOX_RE):
+        for pattern in (_SIZE_TEXT_RE, _SIZE_CLASS_RE, _SIZE_SMALL_RE,
+                        _SIZE_LABEL_RE, _SIZE_SHAREBOX_RE):
             match = pattern.search(text or "")
             if match:
                 size = _parse_size(match.group(1))
@@ -307,7 +383,74 @@ def _page_error(text: str) -> str:
         message = _clean_text(match.group(1))
         if message and len(message) <= 240:
             return message
+    match = _ERROR_CARD_RE.search(text or "")
+    if match:
+        message = _clean_text(match.group(1))
+        if message and len(message) <= 240:
+            return message
     return ""
+
+
+def detect_page(text: str, *, status: int = 200, url: str = "") -> PageSituation:
+    """Classify the current file-host page for the free-download flow.
+
+    The rules cover the current ex-load markup and the older XFileSharingPro
+    layouts: gone/invalid files, premium-only pages, expired sessions, limit
+    and server messages, and the countdown before link generation.
+    """
+    if status in (404, 410):
+        return PageSituation("offline", f"HTTP {status}")
+    path = ""
+    try:
+        path = (urlsplit(url).path or "").lower()
+    except ValueError:
+        pass
+    if path.startswith("/upgrade"):
+        return PageSituation("offline", "removed")
+    if path.startswith("/premium"):
+        return PageSituation("premium", "premium only")
+    visible = _visible_text(text)
+    if _INVALID_FILE_RE.search(visible):
+        return PageSituation("invalid", "file not valid")
+    if _OFFLINE_RE.search(visible):
+        name, _size = page_file_info(text)
+        forms = parse_forms(text)
+        if not (name or _download1_form(forms) is not None
+                or _download2_form(forms) is not None):
+            message = ("no such file" if re.search(r"\bno\s+such\s+file\b", visible, re.I)
+                       else "file not found")
+            return PageSituation("offline", message)
+    if is_premium_only(text):
+        return PageSituation("premium", "premium only")
+    if _EXPIRED_SESSION_RE.search(visible):
+        return PageSituation("expired", "expired download session")
+    if re.search(r"\bwrong\s+captcha\b", visible, re.I):
+        return PageSituation("captcha_error", "wrong captcha")
+    if re.search(r"\bskipped\s+countdown\b", visible, re.I):
+        return PageSituation("error", "countdown skipped")
+    limit = _LIMIT_RE.search(visible)
+    if limit:
+        return PageSituation("limit", limit.group(0).strip()[:140])
+    if re.search(r"\berror\s+happened\s+when\s+generating\s+download\s+link\b",
+                 visible, re.I):
+        return PageSituation("error", "download link generation failed")
+    if re.search(r"\bserver\s+is\s+under\s+maintenance\b|\bunder\s+maintenance\b",
+                 visible, re.I):
+        return PageSituation("error", "server is under maintenance")
+    if re.search(r"\bfile\s+was\s+locked\s+by\s+administrator\b", visible, re.I):
+        return PageSituation("error", "file was locked by administrator")
+    if re.search(r"\bdownloads?\s+(?:\w+\s+)?(?:is\s+|are\s+)?disabled\b",
+                 visible, re.I):
+        match = re.search(r"\bdownloads?\s+(?:are\s+|is\s+)?disabled[^.!\n]{0,100}",
+                          visible, re.I)
+        return PageSituation("error", (match.group(0) if match else "downloads disabled").strip()[:140])
+    seconds = wait_seconds(text)
+    if seconds:
+        return PageSituation("countdown", f"{seconds} s countdown", seconds)
+    forms = parse_forms(text)
+    if (forms or re.search(r"\bfree-dl-trigger\b|\bdownloadbtn\b", text or "", re.I)):
+        return PageSituation("free")
+    return PageSituation("ok")
 
 
 # ------------------------------------------------------------------ forms
@@ -542,6 +685,9 @@ def _captcha_kind(form: Form) -> str:
 _WAIT_PATTERNS = (
     re.compile(r"""id=["']?countdown_str["']?[^>]*>.*?<span[^>]*>\s*(\d+)\s*</span>""",
                re.I | re.S),
+    re.compile(r"""id=["']countdown["'][^>]*>.*?id=["']seconds["'][^>]*>\s*(\d+)\s*<""",
+               re.I | re.S),
+    re.compile(r"""id=["']seconds["'][^>]*>\s*(\d+)\s*<""", re.I),
     re.compile(r"""class=["'][^"']*seconds[^"']*["'][^>]*>\s*(\d+)\s*<""", re.I),
     re.compile(r"""<span[^>]*id=["'][a-z0-9]+["'][^>]*>\s*(\d+)\s*</span>\s*</div>""",
                re.I),
@@ -549,6 +695,7 @@ _WAIT_PATTERNS = (
                re.I),
     re.compile(r"""\bwait\s+(\d+)\s*(?:second|sec)""", re.I),
 )
+_WAIT_TEXT_RE = re.compile(r"\bwait\s+(\d+)\s*(?:seconds?|secs?)\b", re.I)
 
 
 def wait_seconds(text: str) -> int:
@@ -559,6 +706,14 @@ def wait_seconds(text: str) -> int:
                 return max(0, int(match.group(1)))
             except ValueError:
                 continue
+    # Current ex-load pages wrap the number in tags and line breaks, for
+    # example ``Wait <span id="seconds">\n 30\n</span> seconds``.
+    match = _WAIT_TEXT_RE.search(_visible_text(text))
+    if match:
+        try:
+            return max(0, int(match.group(1)))
+        except ValueError:
+            return 0
     return 0
 
 
@@ -808,50 +963,25 @@ class HosterInfo:
     comment: str = ""
 
 
-def _offline_reason(page: _Page) -> str:
-    """Why the page means the file is gone, or an empty string.
-
-    One rule for both the grab check and the download start: a 404/410, a
-    takefile redirect to /upgrade (JDownloader's isOffline override), or a
-    not-found marker on a page with no file info and no download form.  A nav
-    or search form alone must not make a removed file look online.
-    """
-    if page.status in (404, 410):
-        return f"HTTP {page.status}"
-    if urlsplit(page.url).path.lower().startswith("/upgrade"):
-        return "removed"
-    if not _OFFLINE_RE.search(page.text or ""):
-        return ""
-    name, _size = page_file_info(page.text)
-    forms = parse_forms(page.text)
-    if (name or _download1_form(forms) is not None
-            or _download2_form(forms) is not None):
-        return ""
-    return "not found"
-
-
-def _check_offline(hoster: Hoster, page: _Page) -> None:
-    reason = _offline_reason(page)
-    if reason:
-        raise JobError(f"{hoster.label}: file is not available ({reason})")
-
-
-def _check_paid(hoster: Hoster, page: _Page) -> None:
-    if _PAID_RE.search(page.text or ""):
-        raise JobError(f"{hoster.label}: this file needs a paid download")
+class _SessionExpired(Exception):
+    """The flow must reload the file page for a fresh form and token."""
 
 
 def _load_page(hoster: Hoster, page: _Page, *, allow_generic: bool,
-               direct_first: bool = False) -> _Step:
+               direct_first: bool = False,
+               captcha_token: str = "") -> _Step:
     """Apply the one set of page rules the whole free flow shares.
 
-    Offline, captcha, paid-only and direct-URL checks used to be copied into
-    every step; the password and second-download1 paths call this instead, so
-    they cannot drift from the first page's behaviour.  A page returned by a
-    submitted form may carry the direct link next to a site-wide price banner:
-    there the link wins, as it did before the checks were unified.
+    The page is classified once: offline/invalid files, captcha challenges,
+    premium-only pages, expired sessions and retry/limit errors all come from
+    the same :func:`detect_page` result.  A page returned by a submitted form
+    may carry the direct link next to a site-wide price banner: there the link
+    wins, as it did before the checks were unified.
     """
-    _check_offline(hoster, page)
+    situation = detect_page(page.text, status=page.status, url=page.url)
+    if situation.kind in ("offline", "invalid"):
+        reason = situation.message or "not found"
+        raise JobError(f"{hoster.label}: file is not available ({reason})")
     if page.direct:
         return _Step(page, [], page.direct)
     forms = parse_forms(page.text)
@@ -860,8 +990,23 @@ def _load_page(hoster: Hoster, page: _Page, *, allow_generic: bool,
         return _Step(page, forms, direct)
     challenge = page.challenge(allow_generic=allow_generic and not forms)
     if challenge is not None:
-        raise challenge
-    _check_paid(hoster, page)
+        # A supplied response token lets a challenge widget form proceed to
+        # the form step, which puts the token into its real field.  Cookie-only
+        # interstitials and widgets without a token field still park the link.
+        if not (captcha_token.strip() and forms
+                and captcha_response_field(challenge.provider)):
+            raise challenge
+    if situation.kind == "premium":
+        raise JobError(f"{hoster.label}: this file is for premium users only")
+    if situation.kind == "expired":
+        raise _SessionExpired(situation.message or "expired download session")
+    if situation.kind == "captcha_error":
+        raise JobChallenge(f"{hoster.label}: wrong captcha", "Captcha",
+                           page.status, page.url)
+    if situation.kind == "limit":
+        raise JobError(f"{hoster.label}: {situation.message or 'download limit reached'}")
+    if situation.kind == "error":
+        raise JobError(f"{hoster.label}: {situation.message or 'server error'}")
     return _Step(page, forms, direct)
 
 
@@ -895,46 +1040,54 @@ def inspect_link(hoster: Hoster, url: str, *, headers: dict[str, str] | None = N
     name, size = page_file_info(page.text)
     forms = parse_forms(page.text)
     challenge = page.challenge(allow_generic=not forms)
-    reason = _offline_reason(page)
-    if reason:
-        comment = ("file not found" if reason in ("not found", "HTTP 404", "HTTP 410")
-                   else "file not available")
+    situation = detect_page(page.text, status=page.status, url=page.url)
+    if situation.kind in ("offline", "invalid"):
+        if situation.kind == "invalid":
+            comment = "file not valid"
+        elif situation.message in ("file not found", "not found", "no such file",
+                                   "HTTP 404", "HTTP 410"):
+            comment = "file not found"
+        else:
+            comment = "file not available"
         return HosterInfo(name=name, size=size, online=False, comment=comment)
+    if situation.kind == "premium":
+        return HosterInfo(name=name, size=size, online=True,
+                          comment="premium only")
     if challenge is not None:
         return HosterInfo(name=name, size=size, online=None,
                           comment=challenge.reason)
     if page.status >= 500:
         return HosterInfo(name=name, size=size, online=None,
                           comment=f"server error (HTTP {page.status})")
-    comment = "premium only" if _PAID_RE.search(page.text or "") else ""
-    if not comment and any(_is_download_form(form) and _password_field(form)
-                           for form in forms):
+    if situation.kind in ("expired", "limit", "error", "captcha_error"):
+        return HosterInfo(name=name, size=size, online=None,
+                          comment=situation.message)
+    comment = ""
+    if any(_is_download_form(form) and _password_field(form)
+           for form in forms):
         comment = "password protected"
     if not comment:
+        bits: list[str] = []
+        wait = situation.wait_seconds
+        if wait:
+            bits.append(f"countdown {wait} s")
         form = _download2_form(forms)
-        if form is not None and _captcha_kind(form):
-            if not (form.has("code") and plaintext_captcha_code(page.text)):
-                comment = "captcha check"
+        kind = _captcha_kind(form) if form is not None else ""
+        if kind and not (form.has("code") and plaintext_captcha_code(page.text)):
+            bits.append(f"{kind} required")
+        comment = " · ".join(bits)
     online = bool(name or size or forms or page.status < 400)
     return HosterInfo(name=name, size=size, online=online, comment=comment)
 
 
-def resolve_link(hoster: Hoster, url: str, *,
-                 headers: dict[str, str] | None = None, timeout: float = 40.0,
-                 proxy: str = "", cookies: CookieStore | None = None,
-                 password: str = "", stop=None, cancelled=None,
-                 paused: Callable[[], bool] | None = None,
-                 emit: Callable[..., None] | None = None) -> Resolved:
-    """Run the XFS free-download flow and return the direct URL.
-
-    ``password`` is the file password from the hand-off queue.  A protected
-    page without it raises :class:`JobPassword`; a rejected password fails
-    with a clear ``wrong password`` error.  ``stop``/``cancelled`` are the
-    job's events; the countdown polls them so a Pause or Stop does not wait
-    for the full delay.  ``paused`` reports whether the stop was a pause.  A
-    page that needs an image/reCAPTCHA raises :class:`JobChallenge` for the
-    existing browser hand-off.
-    """
+def _resolve_once(hoster: Hoster, url: str, *,
+                  headers: dict[str, str] | None = None, timeout: float = 40.0,
+                  proxy: str = "", cookies: CookieStore | None = None,
+                  password: str = "", captcha_token: str = "",
+                  stop=None, cancelled=None,
+                  paused: Callable[[], bool] | None = None,
+                  emit: Callable[..., None] | None = None) -> Resolved:
+    """Run one attempt of the XFS free-download flow."""
     paused = paused or (lambda: False)
     if cookies is None:
         # The page sets a session cookie that the direct URL needs; keep it
@@ -967,7 +1120,8 @@ def resolve_link(hoster: Hoster, url: str, *,
     forms: list[Form] = []
     for _hop in range(3):
         remember(page)
-        step = _load_page(hoster, page, allow_generic=True)
+        step = _load_page(hoster, page, allow_generic=True,
+                          captcha_token=captcha_token)
         if step.direct:
             return Resolved(step.direct, name, size, page.url)
         forms = step.forms
@@ -984,41 +1138,53 @@ def resolve_link(hoster: Hoster, url: str, *,
 
     form1 = _download1_form(forms)
     if form1 is None:
-        message = _page_error(page.text)
-        raise JobError(f"{hoster.label}: "
-                       f"{message or 'no free download form on the page'}")
-    page, password_used = submit(form1, page)
-    remember(page)
-    step = _load_page(hoster, page, allow_generic=False, direct_first=True)
-    if step.direct:
-        return Resolved(step.direct, name, size, page.url)
-    if password_used and _wrong_password(page.text):
-        raise JobPasswordRejected(f"{hoster.label}: wrong password")
-    forms = step.forms
+        # Current ex-load pages start directly with the download2 form.  The
+        # old flow had a download1 form first; only reject the page when it
+        # has neither free form.
+        if _download2_form(forms) is None:
+            message = _page_error(page.text)
+            situation = detect_page(page.text, status=page.status, url=page.url)
+            if (not message and situation.kind not in ("ok", "free", "password")):
+                message = situation.message
+            raise JobError(f"{hoster.label}: "
+                           f"{message or 'no free download form on the page'}")
+    else:
+        page, password_used = submit(form1, page)
+        remember(page)
+        step = _load_page(hoster, page, allow_generic=False, direct_first=True,
+                          captcha_token=captcha_token)
+        if step.direct:
+            return Resolved(step.direct, name, size, page.url)
+        if password_used and _wrong_password(page.text):
+            raise JobPasswordRejected(f"{hoster.label}: wrong password")
+        forms = step.forms
 
-    if _download2_form(forms) is None:
-        second = _download1_form(forms)
-        if second is not None:
-            # JDownloader's download1max=1: when step one answers with the
-            # step-one form again, wait its countdown and submit it once more.
-            wait(page)
-            page, second_password = submit(second, page)
-            remember(page)
-            step = _load_page(hoster, page, allow_generic=False,
-                              direct_first=True)
-            if step.direct:
-                return Resolved(step.direct, name, size, page.url)
-            if second_password and _wrong_password(page.text):
-                raise JobPasswordRejected(f"{hoster.label}: wrong password")
-            forms = step.forms
-            if second_password:
-                leftover = _download1_form(forms)
-                if (leftover is not None and _download2_form(forms) is None
-                        and _password_field(leftover)):
-                    # The same password step came back without an error text:
-                    # treat the repeated form as a rejected password, not a
-                    # silent dead-end or an endless pass loop.
+        if _download2_form(forms) is None:
+            second = _download1_form(forms)
+            if second is not None:
+                # JDownloader's download1max=1: when step one answers with
+                # the step-one form again, wait its countdown and submit it
+                # once more.
+                wait(page)
+                page, second_password = submit(second, page)
+                remember(page)
+                step = _load_page(hoster, page, allow_generic=False,
+                                  direct_first=True,
+                                  captcha_token=captcha_token)
+                if step.direct:
+                    return Resolved(step.direct, name, size, page.url)
+                if second_password and _wrong_password(page.text):
                     raise JobPasswordRejected(f"{hoster.label}: wrong password")
+                forms = step.forms
+                if second_password:
+                    leftover = _download1_form(forms)
+                    if (leftover is not None and _download2_form(forms) is None
+                            and _password_field(leftover)):
+                        # The same password step came back without an error
+                        # text: treat the repeated form as a rejected password,
+                        # not a silent dead-end or an endless pass loop.
+                        raise JobPasswordRejected(
+                            f"{hoster.label}: wrong password")
 
     for _attempt in range(DOWNLOAD2_ATTEMPTS):
         form2 = _download2_form(forms)
@@ -1039,8 +1205,13 @@ def resolve_link(hoster: Hoster, url: str, *,
                                    page.status, page.url)
         kind = _captcha_kind(form2)
         if kind:
-            raise JobChallenge(f"{hoster.label}: {kind} required", kind,
-                               page.status, page.url)
+            field = captcha_response_field(kind)
+            token = (captcha_token or "").strip()
+            if field and token:
+                form2.set(field, token)
+            else:
+                raise JobChallenge(f"{hoster.label}: {kind} required", kind,
+                                   page.status, page.url)
         if form2.has("adblock_detected") and not form2.get("adblock_detected"):
             form2.set("adblock_detected", "0")
         elapsed = time.monotonic() - started
@@ -1050,7 +1221,8 @@ def resolve_link(hoster: Hoster, url: str, *,
         page = _submit(form2, page, headers=headers, timeout=timeout,
                        proxy=proxy, cookies=cookies)
         remember(page)
-        step = _load_page(hoster, page, allow_generic=False, direct_first=True)
+        step = _load_page(hoster, page, allow_generic=False, direct_first=True,
+                          captcha_token=captcha_token)
         if step.direct:
             return Resolved(step.direct, name, size, page.url)
         if password_used and _wrong_password(page.text):
@@ -1062,12 +1234,69 @@ def resolve_link(hoster: Hoster, url: str, *,
         forms = step.forms
 
     message = _page_error(page.text)
+    if not message:
+        situation = detect_page(page.text, status=page.status, url=page.url)
+        if situation.kind in ("expired", "limit", "error", "captcha_error"):
+            message = situation.message
     raise JobError(f"{hoster.label}: "
                    f"{message or 'no download link on the page'}")
 
 
+def resolve_link(hoster: Hoster, url: str, *,
+                 headers: dict[str, str] | None = None, timeout: float = 40.0,
+                 proxy: str = "", cookies: CookieStore | None = None,
+                 password: str = "", captcha_token: str = "",
+                 stop=None, cancelled=None,
+                 paused: Callable[[], bool] | None = None,
+                 emit: Callable[..., None] | None = None) -> Resolved:
+    """Run the XFS free-download flow and return the direct URL.
+
+    ``password`` is the file password from the hand-off queue.  A protected
+    page without it raises :class:`JobPassword`; a rejected password fails
+    with a clear ``wrong password`` error.  ``captcha_token`` is the solved
+    widget response (``h-captcha-response``, ``g-recaptcha-response`` or
+    ``cf-turnstile-response``) from the hand-off queue; without it a widget
+    page raises :class:`JobChallenge`.  ``stop``/``cancelled`` are the job's
+    events; the countdown polls them so a Pause or Stop does not wait for the
+    full delay.  ``paused`` reports whether the stop was a pause.  An expired
+    download session reloads the file page for a fresh form token up to two
+    times.
+    """
+    paused = paused or (lambda: False)
+    if cookies is None:
+        cookies = CookieStore()
+    reloads = 0
+    while True:
+        if cancelled is not None and cancelled.is_set():
+            raise JobCancelled("cancelled")
+        if stop is not None and stop.is_set():
+            raise JobStopped(paused())
+        try:
+            return _resolve_once(
+                hoster, url, headers=headers, timeout=timeout, proxy=proxy,
+                cookies=cookies, password=password,
+                captcha_token=captcha_token, stop=stop,
+                cancelled=cancelled, paused=paused, emit=emit)
+        except _SessionExpired as exc:
+            reloads += 1
+            if reloads >= 3:
+                raise JobError(
+                    f"{hoster.label}: download session expired; reload the "
+                    "page and try again") from exc
+            log.info("%s: download session expired; reloading the file page",
+                     hoster.label)
+            if emit is not None:
+                try:
+                    emit("log", level="info",
+                         message=(f"{hoster.label}: download session expired; "
+                                  "reloading the page"))
+                except Exception:
+                    log.debug("session reload notice failed", exc_info=True)
+
+
 __all__ = [
-    "EXLOAD", "Hoster", "HosterInfo", "Resolved", "TAKEFILE", "HOSTERS",
-    "hoster_for", "hoster_named", "inspect_link", "page_file_info",
-    "parse_forms", "plaintext_captcha_code", "resolve_link", "wait_seconds",
+    "EXLOAD", "Hoster", "HosterInfo", "PageSituation", "Resolved", "TAKEFILE",
+    "HOSTERS", "detect_page", "hoster_for", "hoster_named", "inspect_link",
+    "is_invalid_file", "is_premium_only", "page_file_info", "parse_forms",
+    "plaintext_captcha_code", "resolve_link", "wait_seconds",
 ]

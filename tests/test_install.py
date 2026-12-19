@@ -84,6 +84,11 @@ class LocalInstallTest(unittest.TestCase):
             icon = data / "icons" / "hicolor" / "scalable" / "apps" / f"{APP_ID}.svg"
             self.assertEqual((app_dir / "VERSION").read_text().strip(), APP_VERSION)
             self.assertTrue((app_dir / "jdlite" / "app.py").is_file())
+            self.assertEqual(
+                (app_dir / "LLM.md").read_bytes(),
+                (ROOT / "docs" / "LLM.md").read_bytes(),
+            )
+            self.assertIn("LLM guide", installed.stdout)
             self.assertTrue(os.access(launcher, os.X_OK))
             self.assertTrue(desktop.is_file())
             self.assertIn("<svg", icon.read_text(encoding="utf-8")[:500])

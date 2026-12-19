@@ -13,6 +13,7 @@ from typing import Any
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .accounts import AccountStore
+from .agent_log import AgentLog
 from .config import Settings
 from .destinations import (effective_folder as effective_destination,
                            normalise_folder)
@@ -204,10 +205,12 @@ class LinkGrabber(QObject):
 
     def __init__(self, settings: Settings, accounts: AccountStore,
                  parent: QObject | None = None,
-                 store_path: Path | None = None) -> None:
+                 store_path: Path | None = None,
+                 agent_log: AgentLog | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
         self.accounts = accounts
+        self._agent_log = agent_log
         self._store_path = Path(store_path) if store_path is not None else None
         self._generation = 0
         self.packages: list[GrabPackage] = []
@@ -587,7 +590,8 @@ class LinkGrabber(QObject):
         self._run += 1
         run = self._run
         self._runs[run] = _RunState()
-        self._analyzer = Analyzer(self.settings, self.accounts, self._emitter(run))
+        self._analyzer = Analyzer(self.settings, self.accounts, self._emitter(run),
+                                  agent_log=self._agent_log)
         self._busy = True
         self.status.emit("Checking links\u2026")
         analyzer = self._analyzer

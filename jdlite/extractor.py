@@ -20,6 +20,7 @@ from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .accounts import AccountStore, auth_headers_for
+from .agent_log import AgentLog
 from .config import Settings
 from .crawler_rules import CrawlerRules, RuleHit
 from .engine_ytdlp import (
@@ -29,7 +30,7 @@ from .engine_ytdlp import (
     playlist_entries,
 )
 from .engines import JobError, JobOptions
-from .hosters import Hoster, HosterInfo, hoster_for, inspect_link
+from .hosters import Hoster, HosterInfo, hoster_for, hoster_named, inspect_link
 from .net import (
     BLOCK,
     CONTAINER_EXTENSIONS,
@@ -44,6 +45,7 @@ from .net import (
     sanitize_filename,
     url_extension,
 )
+from .site_scripts import builtin_script
 from .plugins import (
     domain_of,
     engine_for,
@@ -446,10 +448,12 @@ class Analyzer:
     """Resolves raw input into concrete download candidates."""
 
     def __init__(self, settings: Settings, accounts: AccountStore,
-                 emit: Callable[..., None]) -> None:
+                 emit: Callable[..., None],
+                 agent_log: AgentLog | None = None) -> None:
         self.settings = settings
         self.accounts = accounts
         self._emit_events = emit
+        self._agent_log = agent_log
         self._stop = threading.Event()
         self._executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="analyze")
         self._futures: list = []
@@ -625,7 +629,7 @@ class Analyzer:
             if hit.url != url:
                 self._rule_hits.setdefault(
                     hit.url, RuleHit(url=hit.url, headers=dict(hit.headers),
-                                     rule=hit.rule))
+                                     rule=hit.rule, script=hit.script))
         return hit
 
     def _apply_rules(self, url: str) -> tuple[str, dict[str, str]]:
@@ -635,6 +639,14 @@ class Analyzer:
 
     def _rule_headers_for(self, url: str) -> dict[str, str]:
         return dict(self._rule_hit(url).headers)
+
+    def _script_hoster(self, url: str) -> Hoster | None:
+        """The hoster driven by a built-in LinkCrawler script on *url*."""
+        script_key = self._rule_hit(url).script
+        script = builtin_script(script_key) if script_key else None
+        if script is None or not script.hoster:
+            return None
+        return hoster_named(script.hoster)
 
     # ------------------------------------------------------------------ roots
     def _root(self, root: str, package_hint: str, index: int, total: int) -> None:
@@ -647,7 +659,7 @@ class Analyzer:
         key = root
         label = host_label(root)
         self._emit("status", text=f"Checking {index}/{total}: {label}")
-        hoster = hoster_for(root)
+        hoster = self._script_hoster(root) or hoster_for(root)
         if hoster is not None:
             # The page is a file-host plugin link, not a page to crawl. Check
             # it the way JDownloader's LinkGrabber does and stop here.
@@ -757,6 +769,16 @@ class Analyzer:
                 proxy=self.settings.proxy, cookies=self._cookies)
         except Exception as exc:  # a failed check must not lose the link
             log.debug("hoster check failed for %s", url, exc_info=True)
+            if self._agent_log is not None:
+                try:
+                    self._agent_log.report_plugin_failure(
+                        hoster.key, f"hoster check failed: {exc}",
+                        code="hoster_check_failed",
+                        details={"url": url, "error_type": type(exc).__name__},
+                    )
+                except Exception:
+                    log.warning("could not record a hoster check failure",
+                                exc_info=True)
             return HosterInfo(online=None, comment=f"check failed: {exc}")
 
     def _hoster_candidate(self, url: str, hoster: Hoster, info: HosterInfo,
@@ -901,6 +923,7 @@ class Analyzer:
         their extension, so they survive the media extension filter too.
         """
         return (hoster_for(url) is not None
+                or self._script_hoster(url) is not None
                 or self._keep_extractor_link(url)
                 or is_huggingface_file_link(url))
 
@@ -1258,7 +1281,7 @@ class Analyzer:
             # Hugging Face viewer/navigation links are HTML pages, not files.
             # The /resolve/ or /raw/ link is the real download candidate.
             return
-        hoster = hoster_for(url)
+        hoster = self._script_hoster(url) or hoster_for(url)
         if hoster is not None:
             self._hoster_link(url, key, hoster, referer)
             return

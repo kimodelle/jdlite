@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 
-from ..captcha import MAX_SESSION_TEXT
+from ..captcha import MAX_SESSION_TEXT, captcha_response_field
 from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -51,7 +51,8 @@ class CaptchaPanel(QWidget):
         root.addWidget(self.title)
         self.hint = QLabel(
             "Challenged and password-protected downloads wait here. Solve a "
-            "captcha in your browser and paste its cookies, or enter the file "
+            "captcha in your browser and paste its cookies, or paste the "
+            "widget response token when one is asked for. Enter a file "
             "password in its own field. The queue keeps the links in order."
         )
         self.hint.setProperty("dim", True)
@@ -80,10 +81,24 @@ class CaptchaPanel(QWidget):
         self.session = QPlainTextEdit()
         self.session.setObjectName("captcha-session")
         self.session.setPlaceholderText(
-            "session=…; token=…    (or load a Netscape cookies.txt)")
+            "session=…; other=…    (or load a Netscape cookies.txt)")
         self.session.setFixedHeight(54)
         self.session.setTabChangesFocus(True)
         side.addWidget(self.session)
+
+        self.token_row = QWidget()
+        token_layout = QHBoxLayout(self.token_row)
+        token_layout.setContentsMargins(0, 0, 0, 0)
+        token_layout.setSpacing(6)
+        self.token_label = QLabel("Captcha token")
+        token_layout.addWidget(self.token_label)
+        self.token_edit = QLineEdit()
+        self.token_edit.setObjectName("captcha-token")
+        self.token_edit.setPlaceholderText(
+            "Paste the response token field value from the solved page")
+        self.token_edit.returnPressed.connect(self._resume)
+        token_layout.addWidget(self.token_edit, 1)
+        side.addWidget(self.token_row)
 
         self.password_row = QWidget()
         password_layout = QHBoxLayout(self.password_row)
@@ -135,6 +150,7 @@ class CaptchaPanel(QWidget):
         root.addLayout(body)
 
         self.password_row.setVisible(False)
+        self.token_row.setVisible(False)
         self.set_challenges([])
 
     # ------------------------------------------------------------------ data
@@ -195,6 +211,9 @@ class CaptchaPanel(QWidget):
     def clear_password(self) -> None:
         self.password_edit.clear()
 
+    def clear_token(self) -> None:
+        self.token_edit.clear()
+
     def set_message(self, text: str, *, error: bool = False) -> None:
         color = self._colors["negative"] if error else self._colors["positive"]
         self.message.setStyleSheet(f"color: {color};")
@@ -210,9 +229,19 @@ class CaptchaPanel(QWidget):
         entry = self._entries.get(uid)
         password = self._password_selected()
         if self._mode_uid != uid:
-            # Never carry one file's password over to the next queue entry.
+            # Never carry one file's password or one-use token over to the
+            # next queue entry.
             self.password_edit.clear()
+            self.token_edit.clear()
             self._mode_uid = uid
+        field = "" if entry is None or password else captcha_response_field(
+            getattr(entry, "provider", ""))
+        self.token_row.setVisible(bool(field))
+        if field:
+            self.token_field = field
+            self.token_label.setText(f"{getattr(entry, 'provider', '')} token")
+            self.token_edit.setPlaceholderText(
+                f"Paste the {field} value from the solved page")
         self.password_row.setVisible(password)
         self.session.setVisible(not password)
         self.load_button.setVisible(not password)
@@ -225,8 +254,10 @@ class CaptchaPanel(QWidget):
                 "enter the file password")
         else:
             state = "Browser opened" if entry.opened else "Browser not opened yet"
+            extra = (f"\nPaste cookies and/or the {field} value after solving."
+                     if field else "")
             self.detail.setText(
-                f"{entry.name}\n{entry.url}\n{entry.reason} · {state}")
+                f"{entry.name}\n{entry.url}\n{entry.reason} · {state}{extra}")
         self._update_buttons()
 
     def _update_buttons(self) -> None:
@@ -250,10 +281,21 @@ class CaptchaPanel(QWidget):
             self.set_message("Enter the file password, not session cookies.",
                              error=True)
             return
-        if not self.session.toPlainText().strip():
-            self.set_message("Paste the session cookies first.", error=True)
+        session_text = self.session.toPlainText()
+        token = self.token_edit.text().strip()
+        if not session_text.strip() and not token:
+            self.set_message("Paste the session cookies or a captcha token first.",
+                             error=True)
             return
-        self.resumeRequested.emit(uid, self.session.toPlainText())
+        combined = session_text
+        if token:
+            entry = self._entries.get(uid)
+            field = (captcha_response_field(getattr(entry, "provider", ""))
+                     or "h-captcha-response")
+            token_line = f"{field}={token}"
+            combined = (session_text.rstrip() + "\n" + token_line
+                        if session_text.strip() else token_line)
+        self.resumeRequested.emit(uid, combined)
 
     def _submit_password(self) -> None:
         uid = self.selected_uid()

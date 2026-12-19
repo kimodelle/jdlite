@@ -337,7 +337,7 @@ class LinkGrabberPanel(QWidget):
         self.rules_button = QPushButton("Rules…")
         self.rules_button.setProperty("flat", True)
         self.rules_button.setToolTip(
-            "LinkCrawler rules: rewrite matching links and send custom headers")
+            "LinkCrawler rules: rewrite links, add headers and run built-in site scripts")
         self.rules_button.clicked.connect(self.crawlerRulesRequested.emit)
         self.show_filtered = QCheckBox("Show filtered (0)")
         self.show_filtered.setEnabled(False)

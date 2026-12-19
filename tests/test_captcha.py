@@ -29,10 +29,12 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 from jdlite.accounts import AccountStore  # noqa: E402
 from jdlite.captcha import (  # noqa: E402
     Challenge,
+    captcha_response_field,
     classify_document,
     classify_error,
     classify_headers,
     merge_entries,
+    parse_challenge_input,
     parse_session,
 )
 from jdlite.config import Settings  # noqa: E402
@@ -195,6 +197,42 @@ class SessionParsingTest(unittest.TestCase):
         entries, error = parse_session("x=1", "https://example.com/a")
         self.assertEqual(error, "")
         self.assertEqual(entries[0]["name"], "x")
+
+    def test_handoff_input_accepts_token_cookies_or_both(self):
+        self.assertEqual(captcha_response_field("hCaptcha"), "h-captcha-response")
+        self.assertEqual(captcha_response_field("reCAPTCHA"), "g-recaptcha-response")
+        self.assertEqual(captcha_response_field("Cloudflare Turnstile"),
+                         "cf-turnstile-response")
+        self.assertEqual(captcha_response_field("Cloudflare"), "")
+
+        entries, token, error = parse_challenge_input(
+            "h-captcha-response=token-123", "https://ex-load.com/abc")
+        self.assertEqual((entries, token, error), ([], "token-123", ""))
+
+        entries, token, error = parse_challenge_input(
+            "session=passed\ng-recaptcha-response: token-456",
+            "https://ex-load.com/abc")
+        self.assertEqual(error, "")
+        self.assertEqual(token, "token-456")
+        self.assertEqual([(item["name"], item["value"]) for item in entries],
+                         [("session", "passed")])
+
+        entries, token, error = parse_challenge_input(
+            "captcha-token = quoted-token", "https://ex-load.com/abc")
+        self.assertEqual((entries, token, error),
+                         ([], "quoted-token", ""))
+
+        entries, token, error = parse_challenge_input(
+            "h-captcha-response=\nnot a cookie at all",
+            "https://ex-load.com/abc")
+        self.assertEqual(entries, [])
+        self.assertEqual(token, "")
+        self.assertIn("does not look like a session", error)
+
+        entries, token, error = parse_challenge_input(
+            "", "https://ex-load.com/abc")
+        self.assertEqual((entries, token), ([], ""))
+        self.assertIn("Paste the cookies", error)
 
     def test_merge_replaces_same_cookie(self):
         old = [{"name": "session", "value": "old", "domain": "example.com",

@@ -23,6 +23,18 @@ from urllib.parse import urlsplit
 INSPECT_LIMIT = 64 * 1024
 #: A pasted cookie jar is tiny; refuse an accidentally huge blob.
 MAX_SESSION_TEXT = 256 * 1024
+#: A widget response token is much smaller than a cookie jar.
+MAX_CAPTCHA_TOKEN = 50 * 1024
+#: Form field names used by supported captcha widgets for their response.
+CAPTCHA_RESPONSE_FIELDS = {
+    "hCaptcha": "h-captcha-response",
+    "reCAPTCHA": "g-recaptcha-response",
+    "Cloudflare Turnstile": "cf-turnstile-response",
+}
+_CAPTCHA_TOKEN_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:h-captcha-response|g-recaptcha-response|"
+    r"cf-turnstile-response|captcha[-_ ]?token)[ \t]*[:=][ \t]*(.*?)[ \t]*$"
+)
 
 #: HTTP statuses that can carry a bot/captcha interstitial.
 CHALLENGE_STATUSES = (401, 403, 407, 429, 503)
@@ -166,6 +178,11 @@ def classify_error(message: str) -> Challenge | None:
             "unusual traffic", "human verification")):
         return Challenge("Browser", "Browser verification required")
     return None
+
+
+def captcha_response_field(provider: str) -> str:
+    """Form field that carries a response token for *provider*, if any."""
+    return CAPTCHA_RESPONSE_FIELDS.get((provider or "").strip(), "")
 
 
 # --------------------------------------------------------------------- sessions
@@ -323,14 +340,56 @@ def merge_entries(existing, new) -> list[dict]:
     return list(merged.values())
 
 
+def parse_challenge_input(text: str, url: str) -> tuple[list[dict], str, str]:
+    """Split pasted hand-off text into cookie entries and a captcha token.
+
+    Accepts cookie session text, a token line such as
+    ``h-captcha-response=TOKEN``, or both together.  Returns
+    ``(entries, token, error)``; a non-empty error means nothing can be used.
+    """
+    raw = str(text or "").strip("\ufeff \t\r\n")
+    if not raw:
+        return [], "", ("Paste the cookies from the solved browser session, "
+                         "or a captcha token.")
+    if len(raw) > MAX_SESSION_TEXT:
+        return [], "", "That session is too large."
+    token = ""
+    kept: list[str] = []
+    for line in raw.splitlines():
+        match = _CAPTCHA_TOKEN_LINE_RE.match(line)
+        if match:
+            value = match.group(1).strip().strip("\"'")
+            if value:
+                token = value
+            continue
+        kept.append(line)
+    session_text = "\n".join(kept).strip()
+    if token and (len(token) > MAX_CAPTCHA_TOKEN
+                  or any(ord(ch) < 32 or ord(ch) == 127 for ch in token)):
+        return [], "", "That captcha token is not valid."
+    entries: list[dict] = []
+    if session_text:
+        entries, error = parse_session(session_text, url)
+        if error:
+            return [], "", error
+    if not entries and not token:
+        return [], "", ("Paste the cookies from the solved browser session, "
+                         "or a captcha token.")
+    return entries, token, ""
+
+
 __all__ = [
+    "CAPTCHA_RESPONSE_FIELDS",
     "CHALLENGE_STATUSES",
     "Challenge",
     "INSPECT_LIMIT",
+    "MAX_CAPTCHA_TOKEN",
     "MAX_SESSION_TEXT",
+    "captcha_response_field",
     "classify_document",
     "classify_error",
     "classify_headers",
     "merge_entries",
+    "parse_challenge_input",
     "parse_session",
 ]

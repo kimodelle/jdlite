@@ -1,11 +1,12 @@
-"""LinkCrawler rules: ordered URL rewrites and custom request headers.
+"""LinkCrawler rules: ordered URL rewrites, headers and site scripts.
 
 JDownloader's LinkCrawler rules are a wide system.  JDLite implements the
 local, useful core: for each URL the first enabled rule whose regular
-expression matches may rewrite the URL and/or add request headers.  A rule
-with an empty replacement keeps the URL, which makes header-only rules
-possible.  The same headers travel to page checks, yt-dlp metadata and the
-download job.
+expression matches may rewrite the URL, add request headers and/or select a
+built-in site script.  A rule with an empty replacement keeps the URL, which
+makes header-only and script-only rules possible.  The same headers travel
+to page checks, yt-dlp metadata and the download job; a selected site script
+runs its built-in hoster flow for the matching URL.
 """
 from __future__ import annotations
 
@@ -19,11 +20,14 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
+from .site_scripts import SITE_SCRIPTS, builtin_script
+
 log = logging.getLogger(__name__)
 
 MAX_RULES = 100
 MAX_HEADERS = 32
 MAX_NAME = 120
+MAX_SCRIPT = 40
 MAX_PATTERN = 2000
 MAX_REPLACE = 2000
 MAX_HEADER_VALUE = 4096
@@ -84,6 +88,8 @@ class CrawlerRule:
     pattern: str = ""
     replace: str = ""
     headers: dict[str, str] = field(default_factory=dict)
+    #: Key of a built-in site script, or empty for a plain rewrite/header rule.
+    script: str = ""
 
     @classmethod
     def from_dict(cls, data: Any) -> "CrawlerRule | None":
@@ -108,6 +114,7 @@ class CrawlerRule:
             pattern=str(data.get("pattern") or "")[:MAX_PATTERN],
             replace=str(data.get("replace") or "")[:MAX_REPLACE],
             headers=headers,
+            script=str(data.get("script") or "").strip().lower()[:MAX_SCRIPT],
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -117,6 +124,7 @@ class CrawlerRule:
             "pattern": self.pattern,
             "replace": self.replace,
             "headers": dict(self.headers),
+            "script": self.script,
         }
 
     def headers_text(self) -> str:
@@ -149,8 +157,10 @@ class CrawlerRule:
         error = header_error(self.headers)
         if error:
             return error
-        if not self.replace and not self.headers:
-            return "Add a replacement URL or at least one request header."
+        if self.script and builtin_script(self.script) is None:
+            return f"Unknown built-in script: “{self.script}”."
+        if not self.replace and not self.headers and not self.script:
+            return "Add a replacement URL, a request header or a built-in script."
         return ""
 
 
@@ -171,6 +181,7 @@ class RuleHit:
     url: str
     headers: dict[str, str] = field(default_factory=dict)
     rule: str = ""
+    script: str = ""
 
 
 class CrawlerRules:
@@ -183,7 +194,7 @@ class CrawlerRules:
             rule = raw if isinstance(raw, CrawlerRule) else CrawlerRule.from_dict(raw)
             if rule is None or not rule.enabled:
                 continue
-            if not rule.replace and not rule.headers:
+            if not rule.replace and not rule.headers and not rule.script:
                 continue
             error = rule.error()
             if error:
@@ -231,8 +242,18 @@ class CrawlerRules:
                     log.warning("LinkCrawler rule %s produced an invalid URL: %r",
                                 rule.name, final)
                     continue
-            return RuleHit(url=final, headers=dict(rule.headers), rule=rule.name)
+            return RuleHit(url=final, headers=dict(rule.headers),
+                           rule=rule.name, script=rule.script)
         return RuleHit(url=url)
+
+
+def builtin_script_rule(key: str) -> CrawlerRule | None:
+    """Build a ready-to-use rule for the named built-in site script."""
+    script = builtin_script(key)
+    if script is None:
+        return None
+    return CrawlerRule(enabled=True, name=script.label,
+                       pattern=script.pattern, script=script.key)
 
 
 def export_rules_json(rules: Iterable[CrawlerRule]) -> str:
@@ -314,6 +335,7 @@ def import_rules_json(text: str) -> RuleImport:
 def _field_length_error(raw: dict[str, Any]) -> str:
     for key, limit, label in (
             ("name", MAX_NAME, "The website or rule name"),
+            ("script", MAX_SCRIPT, "The built-in script name"),
             ("pattern", MAX_PATTERN, "The URL pattern"),
             ("replace", MAX_REPLACE, "The replacement")):
         value = raw.get(key)
@@ -381,6 +403,8 @@ __all__ = [
     "MAX_RULE_FILE_BYTES",
     "RULES_FILE_FORMAT",
     "RULES_FILE_VERSION",
+    "SITE_SCRIPTS",
+    "builtin_script_rule",
     "export_rules_json",
     "header_error",
     "import_rules_json",

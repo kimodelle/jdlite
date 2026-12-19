@@ -8,14 +8,35 @@ multi-connection, resumable transfers.
 It is a real Qt application (PyQt6), so it uses the desktop palette — Breeze
 Dark on Plasma — needs no JVM, and starts in well under a second.
 
-Current release: **1.3.0**. Run `jdlite --version` (or `./install.sh --version`)
+Current release: **1.4.0**. Run `jdlite --version` (or `./install.sh --version`)
 to print the installed version.
+
+For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
+`install.sh` installs it as `LLM.md` beside the installed app.
 
 ![JDLite download list](docs/screenshot.png)
 
 ![JDLite LinkGrabber](docs/linkgrabber.png)
 
-## Release notes — 1.3.0
+## Release notes — 1.4.0
+
+- **Headless agent API and failure log.** `jdlite agent` runs the queue and
+  LinkGrabber without a window over an owner-only local Unix socket. A rotating
+  JSONL log records tool, plugin and download failures; agents can report and
+  query it, and secrets in details are redacted.
+- **Optional window during headless runs.** The Settings checkbox **Show the
+  window while the headless agent runs** opens the normal JDLite window on the
+  agent's queue so you can watch links arrive and downloads run. Turn it off to
+  run with no window. If the agent window is hidden in the tray while the box is
+  on, running `jdlite` brings it back, including while the agent is in a long
+  `wait`. A daemon on a custom `--socket` path is found too.
+- **LLM quick-start guide.** `docs/LLM.md` gives a compact walkthrough of the
+  headless API, window reveal, logs and common error codes. `install.sh`
+  installs it as `LLM.md` beside the app.
+- **LinkCrawler and hoster updates.** Built-in site scripts, ex-load detection
+  rules and captcha hand-off improvements keep current file-host pages working.
+
+### 1.3.0
 
 - **LinkCrawler rules and rule files.** URL rewrite and header rules include a
   per-rule Configure… button, an enabled toggle and validated JSON import and
@@ -70,7 +91,7 @@ not application features for this Linux-only project and are not compared.
 | JDownloader feature area | Status | JDLite behavior and limits |
 |---|---|---|
 | Link collection / LinkGrabber | Implemented | Paste, drag & drop, command-line URLs and plain-text containers feed the LinkGrabber. Pages list media and archive links and packages; sizes and availability appear when link checking is enabled. |
-| LinkCrawler rules | Partial | The LinkCrawler rules dialog stores website scraping configurations: ordered URL regex rules with a per-row Configure… settings button, an enabled toggle and JSON import/export. Rules rewrite matching links with capture groups and add request headers; the first enabled match wins. Imported rules append after existing rules, and invalid entries are skipped; exports are atomic, owner-only files that include header values in plain text. Headers reach page checks, yt-dlp metadata and HTTP downloads, and are dropped on cross-origin HTTP redirects. No DEEPDECRYPT or JavaScript rule actions. |
+| LinkCrawler rules | Partial | The LinkCrawler rules dialog stores website scraping configurations: ordered URL regex rules with a per-row Configure… settings button, an enabled toggle and JSON import/export. Rules rewrite matching links with capture groups, add request headers and can run a built-in site script; the first enabled match wins. **Add script…** adds a ready-to-use Ex-Load rule, and the rule editor can assign the built-in script to a custom pattern. Imported rules append after existing rules, and invalid entries are skipped; exports are atomic, owner-only files that include header values in plain text. Headers reach page checks, yt-dlp metadata and HTTP downloads, and are dropped on cross-origin HTTP redirects. No DEEPDECRYPT or arbitrary JavaScript rule actions; the built-in script runs the Ex-Load hoster flow. |
 | Packagizer | Partial | Ordered URL and file-name regex rules run when links move to Downloads: rename, package name, folder, comment and stop. Local rules only; not the full JDownloader condition set. |
 | LinkGrabber filters and views | Partial | Permanent text or regex hide filters with **Show filtered**; saved text or regex views show or hide matches. A local subset of JDownloader's filter fields. |
 | Automatic LinkGrabber move | Partial | Automatic move after a grab, optionally restricted to a case-insensitive extension allowlist; permanent filters still apply and non-matching links stay in the LinkGrabber. This fixed rule is not JDownloader's auto-confirm condition set. |
@@ -88,7 +109,7 @@ not application features for this Linux-only project and are not compared.
 | yt-dlp / site-video support | Implemented | Uses the installed yt-dlp release's extractor set to recognise and download media sites and playlists. Matching roots and container links go straight to yt-dlp; crawled page links get a cached metadata check and otherwise fall back to the page crawler; an opt-in cached probe covers pages no extractor owns. Video defaults to MP4; MKV retry; ffmpeg merges separate streams. DRM is out of scope. File-host pages are handled separately by the hoster plugins (takefile, ex-load). |
 | Media quality picker | Partial | **Quality…** on LinkGrabber links and queued downloads: choose the video stream, audio stream and output container before download. Only yt-dlp links that expose separate formats; quality cannot change after download data starts. |
 | Account / hoster credentials | Partial | Store host, username, password, enabled and premium flags and a comment; keyring through `secret-tool`, obfuscated otherwise; HTTP Basic auth headers. No hoster-specific login, cookie refresh or premium API; the premium flag is stored and shown but no hoster plugin consumes it. |
-| Hoster / decrypt plugins | Partial | Built-in XFileSharingPro plugins for takefile.link (with its subdomains), filecheck.link and ex-load.com copy JDownloader's free-download page flow: link check, free form, countdown, ex-load plaintext captcha, password-protected files, a second download1 pass, and direct-URL extraction. No generic plugin loader or decrypters; MEGA/1fichier/Rapidgator and premium hoster logins get no special handling. |
+| Hoster / decrypt plugins | Partial | Built-in XFileSharingPro plugins for takefile.link (with its subdomains), filecheck.link and ex-load.com copy JDownloader's free-download page flow: link check, free form, countdown, ex-load plaintext captcha, password-protected files, a second download1 pass, the current ex-load download2-only page, and direct-URL extraction. Page detection reports file not found, invalid file, premium-only files, expired download sessions, skipped countdowns, wait limits, wrong captcha and server errors. No generic plugin loader or decrypters; MEGA/1fichier/Rapidgator and premium hoster logins get no special handling. |
 | Captcha hand-off | Partial | Recognises Cloudflare managed-challenge/Turnstile, reCAPTCHA, hCaptcha and generic forms; pauses the link, opens the oldest challenge and resumes after pasted or Netscape cookies are imported. Also asks for a file password in the same dock. Manual only: no OCR, recogniser farm or bundled solver; a site can reject the session. |
 | Proxy | Implemented | One HTTP/HTTPS proxy URL with optional user and password; used by the HTTP engine and passed to yt-dlp as `--proxy`. One static proxy only; no pool or rotation. |
 | Multiple IP addresses | Not implemented | No pool of outbound IP addresses. The objective is several outbound addresses (proxy URLs or local source addresses) assigned by website, with IP rotation from the per-website request rules. |
@@ -105,11 +126,12 @@ not application features for this Linux-only project and are not compared.
 | DLC / CCF / RSDF containers | Not implemented | No parser for DLC, CCF or RSDF containers; only plain-text containers. |
 | In-app update / WebUpdate | Not implemented | No in-app update check or WebUpdate; install and upgrade by running `install.sh` from a source tree. |
 | Module / extension manager | Not implemented | No module or extension manager; all features are built into the application. |
-| MyJDownloader remote control | Not implemented | No MyJDownloader account link, remote API or web control. |
+| MyJDownloader remote control | Not implemented | No MyJDownloader account link, remote API or web control. The local headless agent API is separate. |
+| Headless control API and failure log | Implemented | `jdlite agent` runs the queue and LinkGrabber without a window through a local owner-only Unix socket (`serve`, `call`, `methods`, `report`, `logs`), with a rotating JSONL failure log and Python helpers for tools and plugins. The **Show the window while the headless agent runs** Settings checkbox opens the normal window on the agent's queue so the user can watch it work. Local user socket only: no network listener, web UI or MyJDownloader account; no third-party plugin loading (hoster plugins are built in). |
 | Browser extension | Not implemented | No browser extension or native messaging host. |
 | Tray / notifications | Implemented | Tray icon with show, start, pause, clipboard toggle, settings and quit, plus notifications. |
 | Statistics | Implemented | Session totals, per-host traffic and a live speed graph. |
-| Single instance | Implemented | `QLocalServer` single instance; `jdlite URL…` forwards links to the running window. |
+| Single instance | Implemented | `QLocalServer` single instance; `jdlite URL…` forwards links to the running window. A per-configuration lock keeps separate window and headless processes from using the same queue files at once; the headless agent can open its own window on its queue through the Settings checkbox. |
 
 ### Per-website request rules (objective)
 
@@ -180,23 +202,55 @@ and short forms open the page JDownloader's `getContentURL()` uses
 (`/d/<id>` for `/e/`, `/<id>` for `embed-…html`).
 
 Grabbing one does a single page GET, as the LinkGrabber check does: it reads
-the file name and size (`fname`, `dfilename`, `File Size`, `filesize` fields and
-the download heading), marks **File Not Found**/deleted/expired pages offline
-and a `class="price"` file **premium only**, and adds the link as a normal
+the file name and size (current `<h1>` headings and `small-mono` size span, plus
+`fname`, `dfilename`, `File Size`, `filesize` fields and older download
+headings), applies the page detection rules, and adds the link as a normal
 HTTP job. No countdown runs at grab time.
 
+The detection rules cover the current ex-load page layout and older XFS pages:
+
+- **File not found:** HTTP 404/410, an XFS `/upgrade` redirect, `File Not
+  Found`, deleted/expired text, or an error card such as `Error` / `No such
+  file` marks the link offline with `file not found`.
+- **File not valid:** `File not valid` (an error-card message) marks the link
+  offline with `file not valid`.
+- **Premium only:** a `Premium Only` badge or `This file is available for
+  Premium Users only` message (even when a `<span>` splits the words) marks the
+  link **premium only**. Download start fails with `this file is for premium
+  users only`.
+- **Countdown:** the timer is read from `#seconds`, `#countdown`, `Wait N
+  seconds` text with nested tags, and older countdown markups. A free page
+  shows `countdown 30 s` in its grab comment.
+- **Captcha:** an hCaptcha widget on the form adds `hCaptcha required` to the
+  comment. Download start sends the link to the browser hand-off instead of
+  posting the form without a token, because the site answers such a POST with a
+  redirect to its premium page. A solved widget token pasted into the hand-off
+  is sent as `h-captcha-response` in the `download2` POST.
+- **Expired session:** `Expired download session` makes download start reload
+  the file page for a fresh `rand` token and retry, up to two reloads.
+- **Retry/limit errors:** `Skipped countdown`, wait-limit messages such as
+  `You have to wait 24 hours`, wrong-captcha responses and download-link
+  server errors fail with a clear message instead of looping. A grab-time
+  check reports these pages with unknown availability, not as online files.
+
 Download start runs the free flow in the engine, where the host plugin runs in
-JDownloader: submit the `op=download1` form (drop `method_premium`, always add
-`method_free`), then find the `op=download2`/`F1` confirm form, fill ex-load's
-plaintext captcha by sorting its positioned letters exactly as the plugin does,
-wait the parsed countdown, and submit. A short page's JavaScript or meta-refresh
-redirect is followed for two hops. The direct URL is read from the final
-non-HTML redirect, or from an XFS `/files`/`/d`/`/dl` path in an anchor or a
-`location.href` assignment; an unrelated `.rar` link, an image `src` or a
-favicon is never taken as the download. The page URL is kept as Referer and the
-session cookies the page set are used for the direct request. The plugin uses
-one connection, and one free download per host runs at a time, matching
-JDownloader's XFS limits. A Pause or Stop interrupts the countdown at once.
+JDownloader. Current ex-load pages start directly with the `op=download2`/`F1`
+form: detect the page situation, reject offline/invalid/premium pages, open the
+hand-off for an image/hCaptcha/reCAPTCHA challenge unless the hand-off
+supplied a widget token, wait the parsed countdown, then submit the token in
+its form field. The older flow is still supported: submit the
+`op=download1` form (drop `method_premium`, always add `method_free`), then find
+the `op=download2`/`F1` confirm form, fill ex-load's plaintext captcha by
+sorting its positioned letters exactly as the plugin does, wait the countdown,
+and submit. A short page's JavaScript or meta-refresh redirect is followed for
+two hops. The direct URL is read from the final non-HTML redirect, or from an
+XFS `/files`/`/d`/`/dl` path in an anchor or a `location.href` assignment; an
+unrelated `.rar` link, an image `src` or a favicon is never taken as the
+download. The page URL is kept as Referer and the session cookies the page set
+are used for the direct request. The plugin uses one connection, and one free
+download per host runs at a time, matching JDownloader's XFS limits. A Pause or
+Stop interrupts the countdown at once, and a countdown longer than 300 s is
+refused.
 
 A password input (`password`, `pass` or `passwd`) on the free form marks the
 file as **password protected** at grab time. The form is not submitted until
@@ -207,13 +261,12 @@ repeating the rejected value or dead-ending. When step one answers with the
 `op=download1` form again (JDownloader's `download1max`), JDLite waits that
 page's countdown and submits step one once more before the download2 loop.
 
-When the page needs an image, reCAPTCHA or hCaptcha that is not in its markup,
-the link enters the normal **Captcha and password hand-off** queue instead of
-guessing.
+When the page needs an image captcha or a widget (reCAPTCHA, hCaptcha,
+Cloudflare Turnstile) without a supplied response token, the link enters the
+normal **Captcha and password hand-off** queue instead of guessing.
 Premium accounts are not logged in: only the anonymous free flow is copied. A
-countdown longer than 300 s is refused with a message. A resumed partial
-download is matched by the file page URL, so a newly generated direct URL does
-not discard verified range data.
+resumed partial download is matched by the file page URL, so a newly generated
+direct URL does not discard verified range data.
 
 ### Captcha and password hand-off
 
@@ -235,13 +288,19 @@ skipping or
 removing the head opens the next one. A restored or paused queue does not open
 a browser on its own; press **Open in browser** to start a hand-off.
 
-Solve the page, then paste its cookies into the dock as `name=value; …` or load
-a Netscape `cookies.txt` and press **Import & resume**. Entries for other
-domains are ignored, and a session with no cookie for the challenged host is
-refused instead of resuming. The cookies are scoped to that link, handed to
-its HTTP or yt-dlp retry, and kept in memory only: they are never written to
-`downloads.json`. There is no captcha solving or OCR, and a site can still
-reject an imported session: a new challenge returns the link to the queue,
+Solve the page, then press **Import & resume**. Paste cookies as
+`name=value; …` or load a Netscape `cookies.txt` when the site needs them;
+entries for other domains are ignored, and a cookie-only session with no
+cookie for the challenged host is refused instead of resuming. For a supported
+widget (hCaptcha, reCAPTCHA or Cloudflare Turnstile), paste the widget's
+response value into the **Captcha token** field: use the
+`h-captcha-response`, `g-recaptcha-response` or `cf-turnstile-response` value
+from the solved page. JDLite sends that token in the hoster's download form.
+Cookies, a token, or both together are accepted. The cookies and token are
+scoped to that link, handed to its HTTP or yt-dlp retry, and kept in memory
+only: they are never written to `downloads.json` and a new challenge clears an
+old token. There is no captcha solving or OCR, and a site can still reject an
+imported session or token: a new challenge returns the link to the queue,
 while a plain rejection becomes an ordinary **Error** (and is not retried
 forever).
 
@@ -403,15 +462,179 @@ the whole set is removed, not just its first volume.
 ./run.sh https://…       # start and add links
 ./run.sh ~/links.txt     # add a container file
 ./run.sh --minimized     # start in the tray
+./run.sh agent serve     # run without a window (see below)
 ```
 
 Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
 
 ```bash
-./install.sh              # install the current release, 1.3.0
+./install.sh              # install the current release, 1.4.0
 ./install.sh --version    # print the version that would be installed
 ./install.sh --uninstall  # remove the launcher, menu entry and app files
 ```
+
+## Headless agent API and failure log
+
+`jdlite agent` runs the same queue, LinkGrabber and plugins without a window,
+for scripts and LLM agents. By default it creates no window, and separate
+window and agent processes cannot use one configuration folder at the same
+time: the window refuses to start while the agent runs, and `agent serve`
+refuses while the window or another agent runs. Stop the window, or stop the
+agent with `jdlite agent call shutdown`, before you switch.
+
+To watch the agent work, turn on **Settings → General → Show the window while
+the headless agent runs** (`show_gui_when_headless` in settings and
+`config_set`). Close any window that is already open, then start
+`jdlite agent serve`; with the box on it opens the normal JDLite window on the
+agent's own queue: grabbed links, downloads, progress, logs and challenge
+dialogs update live, and you can still use the window. Turning the box off in
+the window or with `config_set` hides the window while the daemon keeps
+running; saving an unrelated setting does not reopen a window you hid. If the daemon started without a window, a changed setting takes
+effect at the next `serve` start. With close-to-tray active, closing the window
+hides it and the agent continues; **Quit** stops the daemon. Without a tray,
+closing the window stops the agent. If the box is on but no desktop display is
+available (and `QT_QPA_PLATFORM` is unset), `serve` exits with
+`gui_unavailable`. The daemon start line includes `gui`, and `status` includes
+`gui_window`, `gui_open` and `show_gui_when_headless`. When the agent window is
+hidden in the tray and the box is on, running `jdlite` shows and raises that
+window (and exits 0) instead of reporting that the headless agent is already
+running. This also works while the agent is blocked in `wait`. Any links on the
+`jdlite` command line are sent to the window's LinkGrabber. A daemon started
+with an explicit socket path records that path in
+`~/.config/jdlite/agent-socket`, so a plain `jdlite` finds it too; you can also
+select it directly with `jdlite --socket /tmp/jd.sock`. With the box off,
+`jdlite` refuses to start a second window as before; if the agent was started
+without a window, it asks you to stop and restart the agent with the box on.
+
+Start the daemon in the foreground (or in a service). `./run.sh agent serve`
+runs from the source tree; the installed command is `jdlite agent serve`. For
+a compact walkthrough, see [`docs/LLM.md`](docs/LLM.md) (installed as
+`$XDG_DATA_HOME/jdlite/LLM.md`, default `~/.local/share/jdlite/LLM.md`).
+
+```bash
+jdlite agent serve &                         # foreground daemon
+jdlite agent serve --socket /tmp/jd.sock     # optional explicit socket path
+jdlite agent methods                         # method catalog: names, params, aliases
+jdlite agent call status
+jdlite agent call grab '{"urls":["https://example.test/file.bin"]}'
+jdlite agent call wait '{"target":"grabber","timeout":30}'
+jdlite agent call move_to_downloads '{"start":true}'
+jdlite agent call wait '{"target":"downloads","timeout":300}'
+jdlite agent call downloads_list '{"state":"finished"}'
+jdlite agent call shutdown
+```
+
+`jdlite --socket /tmp/jd.sock` shows the window of a daemon on that socket and
+sends any command-line links to its LinkGrabber. `call` sends one newline-delimited JSON request (`{"method": …, "params": {…}}`)
+and prints `{"ok":true,"result":…}` or `{"ok":false,"error":{"code":…,
+"message":…,"details":…}}`. It exits 0 on success and 1 on an error (2 for
+invalid CLI JSON). Pass `-` as `params` to read the JSON object from standard
+input. The default socket is `$XDG_RUNTIME_DIR/jdlite-agent-<uid>.sock`, or
+`~/.config/jdlite/agent.sock` when `XDG_RUNTIME_DIR` is unset. It is owner-only
+(0600). Requests are capped at 1 MiB and responses at 32 MiB.
+
+Main methods (see `jdlite agent methods` for every parameter and alias):
+
+- `grab` (`add_urls`) adds URLs or local container files. `wait` pumps the app
+  until the grabber and/or queue settles; a timeout is not an error — inspect
+  `reached`, `stopped` and `status` (0–300 s, default 30). `SIGINT` or
+  `SIGTERM` stops a running wait and then the daemon.
+- `grabber_list` shows packages and links with permanent-filter state.
+  `move_to_downloads` (`move`) moves unfiltered links, or the links in `uids`;
+  hidden links need `include_filtered: true` (an explicit hidden UID fails with
+  `filtered`). `start` defaults to `settings.auto_start`; `false` stages the
+  links as paused. `remove_grabbed` and `clear_grabber` manage the grabber.
+- `downloads_list` (`list_downloads`) filters by `state`, `uids` or `limit`.
+  `start`, `pause`, `stop` and `force_start` act on all links or on `uids`;
+  `remove_downloads` (`remove`, optional `delete_files`), `remove_finished` and
+  `clean_errors` clean the queue.
+- `challenges` lists captcha, browser-session and file-password waits.
+  `resume_challenge` takes cookie text and/or a widget token in `input` (or
+  `session`), `resume_password` takes a file password, and `skip_challenge`
+  gives up without counting a failure. Headless mode opens no browser: solve
+  the challenge elsewhere, then give the cookie text or password.
+- `config_get` returns non-secret operational settings; `config_set` changes
+  and saves the allowlisted settings shown by `methods`, including
+  `show_gui_when_headless`. Proxy, account passwords and extraction password
+  lists stay out of the API.
+- `log_report` (`report_failure`), `log_query` (`log_list`) and `log_clear`
+  read and write the failure log. `show_window` shows and raises the agent's
+  window when it was hidden in the tray. It accepts an optional `urls` list
+  and adds those links or local files to the LinkGrabber. `shutdown` saves
+  state and stops the daemon. While a `wait` request blocks the loop, the
+  daemon still services `ping`, `status`, `show_window` and `shutdown`.
+
+Failed API calls are written to the failure log automatically under the tool
+name that was called (except the `log_*` methods). Invalid JSON, oversized
+requests and server errors use the tool name `agent.server`.
+
+The failure log is `~/.cache/jdlite/logs/agent-log.jsonl` (respects
+`XDG_CACHE_HOME`), mode 0600. Each line is one JSON object with `id`,
+`timestamp` (Unix seconds), `time` (UTC ISO-8601), `level` (`info`, `warning`,
+`error`), `origin` (`agent`, `tool`, `plugin`, `app`), `tool`, `plugin`, `code`,
+`message`, `details` and `link_uid`. The file rotates at 2 MiB and keeps two
+backups (`.1`, `.2`). A lock file serialises writers from different processes.
+Keys in `details` that look like secrets (`password`, `passwd`, `passphrase`,
+`token`, `cookie`, `secret`, `authorization`, `api_key`, `api-key`, `apikey`)
+are replaced with `[redacted]`. Text is truncated and nesting is bounded.
+`log_query` returns the newest matching records in time order and skips corrupt
+lines.
+
+The app logs terminal download failures (`download_failed`), extraction
+failures (`extraction_failed`) and download-folder errors (`folder_error`).
+A hoster plugin failure during link checking (`hoster_check_failed`) or a
+terminal download (`download_failed`) carries `origin: "plugin"` and the plugin
+key, for example `exload`.
+
+CLI report and query work with or without the daemon. Without a reachable
+default daemon they read and write the local failure log directly; with
+`--socket`, they require that daemon.
+
+```bash
+jdlite agent report "page parse failed" --plugin exload --tool parser \
+    --code parse_failed --details '{"url":"https://example.test/p","token":"secret"}'
+jdlite agent logs --plugin exload --limit 20
+jdlite agent logs --level error --since 1766000000 --tool move_to_downloads
+```
+
+Tools and plugins written in Python use the same log directly (no daemon
+needed):
+
+```python
+from jdlite.agent_log import report_failure, report_plugin_failure, report_tool_failure
+
+report_tool_failure("my_tool", "could not parse input", code="parse_failed",
+                    details={"input": "..."})
+report_plugin_failure("exload", "page layout changed", code="parse_failed",
+                      details={"url": "..."})
+report_failure("background check failed", code="check_failed")
+```
+
+`report_tool_failure` sets `origin="tool"` and `tool`; `report_plugin_failure`
+sets `origin="plugin"` and `plugin`. Pass `AgentLog(path)` to `AgentAPI`,
+`DownloadManager`, `LinkGrabber` or `Analyzer` for a custom log file, or call
+the module helpers above for the default log.
+
+For an in-process controller, construct `AgentAPI` and call the same methods
+through `dispatch` (it raises `AgentError` with `.code`, `.message` and
+`.details`). Call `close()` to pause jobs and save state:
+
+```python
+from jdlite.agent_api import AgentAPI
+
+api = AgentAPI()
+try:
+    api.dispatch("grab", {"urls": ["https://example.test/file.bin"]})
+    api.dispatch("wait", {"target": "grabber", "timeout": 30})
+    api.dispatch("move_to_downloads", {"start": True})
+finally:
+    api.close()
+```
+
+`AgentAPI` creates only a `QCoreApplication`; it creates no widgets. It also
+acquires the same per-configuration lock as the window and daemon, releases it
+in `close()`, and raises `AgentError` with code `already_running` when another
+owner is active.
 
 ## Using it
 
@@ -446,13 +669,19 @@ Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
    folder or comment, and stop after a match.
    **Rules…** in the LinkGrabber (or **Tools → LinkCrawler rules…**) opens
    the website scraping rule list. Each row is one website configuration: an
-   enabled toggle, a name, a URL regex pattern, an optional replacement URL and
-   optional request headers, with a **Configure…** button on the row to edit
-   its settings. **Add website…** creates a rule, **Remove** and **Move up** /
-   **Move down** change the list, and the first matching enabled rule wins.
+   enabled toggle, a name, a URL regex pattern, an optional replacement URL,
+   an optional built-in site script and optional request headers, with a
+   **Configure…** button on the row to edit its settings. **Add website…**
+   creates a rule, **Add script…** adds a ready-to-use **Ex-Load download
+   script** rule, **Remove** and **Move up** / **Move down** change the list,
+   and the first matching enabled rule wins. A script rule runs the built-in
+   hoster page flow for matching URLs (detecting errors, premium-only files,
+   captcha and the countdown); it is a built-in flow, not arbitrary JavaScript.
+   The rule editor's **Built-in site script** selector can add the script to a
+   custom URL pattern, with optional rewrite and headers.
    **Import…** appends rules from a JSON file exported by JDLite (or a plain
    JSON list of rules); invalid entries are skipped and reported, and the list
-   stays capped at 100 rules.    **Export…** saves all rules as a JSON file with owner-only permissions;
+   stays capped at 100 rules. **Export…** saves all rules as a JSON file with owner-only permissions;
    header values are in plain text. Rules apply to links you add and to
    links found by page crawls, and their headers travel with the page check,
    yt-dlp metadata and the download. Header values are stored in
@@ -505,7 +734,8 @@ Settings cover the download folder, package subfolders, concurrency, chunks per
 file, per-host limit, retries, timeout, speed limit, proxy, user agent, theme
 (desktop / dark / light), FolderWatch folder, clipboard behaviour, tray behaviour, the yt-dlp
 binary, full-extractor link recognition, the opt-in yt-dlp page probe and
-browser cookies, page crawling, extraction and the reconnect script. Packagizer
+browser cookies, page crawling, extraction, the reconnect script and whether
+the headless agent opens the window. Packagizer
 rules, LinkCrawler rules, permanent LinkGrabber filters and saved views live in
 the same settings file and are managed from **Tools → Packagizer rules…**,
 **Tools → LinkCrawler rules…**, **Tools → LinkGrabber filters…** and the
@@ -522,7 +752,10 @@ LinkGrabber's view controls.
 | `~/.config/jdlite/accounts.json` | host accounts (obfuscated if no keyring) |
 | `~/.config/jdlite/schedule.json` | scheduler tasks |
 | `~/.config/jdlite/ui.json` | window layout |
+| `~/.config/jdlite/agent.lock` | advisory lock shared by the window and the headless agent |
+| `$XDG_RUNTIME_DIR/jdlite-agent-<uid>.sock` (or `~/.config/jdlite/agent.sock`) | owner-only headless agent socket |
 | `~/.cache/jdlite/logs/jdlite.log` | rotating log file |
+| `~/.cache/jdlite/logs/agent-log.jsonl` (plus `.1`, `.2`) | rotating structured failure log for agents, tools, plugins and the app |
 | `<destination>/<file>.part` | in-progress data + `.part.json` resume map; `.part.json.tmp` is the temporary atomic-write file and is removed when the job ends; lives in the download folder, package subfolder or custom package folder beside the final file |
 
 `grabber.json` holds the waiting LinkGrabber packages and links, including
@@ -544,6 +777,9 @@ instance. To recover the backup by hand, stop JDLite and copy
 ```
 jdlite/
   app.py            application bootstrap, single instance, --check
+  agent_api.py      headless AgentAPI, local Unix-socket server, config lock
+  agent_log.py      rotating JSONL tool/plugin/app failure log with redaction
+  agent_cli.py      jdlite agent serve/call/report/logs/methods commands
   manager.py        queue scheduling, retries, persistence, auto-extraction
   engine_http.py    chunked, resumable HTTP engine (os.pwrite, Range, rate limiter)
   engine_ytdlp.py   media downloads through the yt-dlp CLI
@@ -606,10 +842,11 @@ become unverified on the next start instead of staying silently accepted.
 
 ```bash
 PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 55 extraction tests
+PYTHONPATH=. python3 -m unittest tests.test_agent_log tests.test_agent_api -q  # 35 agent tests
 TMP=$(mktemp -d)
 XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" \
 XDG_DATA_HOME="$TMP/data" PYTHONPATH=. \
-    python3 -m unittest discover -s tests -t tests                 # 536 tests
+    python3 -m unittest discover -s tests -t tests                 # 589 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 PYTHONPATH=. python3 tests/ui_desktop.py tray                 # real tray host
 JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \
@@ -630,9 +867,11 @@ xvfb-run -a env -u DBUS_SESSION_BUS_ADDRESS QT_QPA_PLATFORM=xcb \
 The suite covers the HTTP engine (multi-connection, redirects, pause/resume,
 resume integrity for truncated/zero-filled/healthy parts, 404s, servers without
 range support, empty files, and invalid URL or proxy values), the takefile and
-ex-load hoster flow (local XFileSharingPro fixture: free form, countdown,
-plaintext captcha, redirect and anchor direct URLs, offline pages, one
-connection, and the captcha hand-off), the analyser
+ex-load hoster flow (local XFileSharingPro fixtures for both the older
+`download1` flow and the current `download2`-only page: free form, countdown,
+plaintext captcha, redirect and anchor direct URLs, offline, invalid and
+premium-only pages, expired-session reload, skipped countdown, hCaptcha
+hand-off, one connection, and the LinkCrawler Ex-Load script), the analyser
 (page crawling, player-config and nested embedded-iframe scraping, containers,
 unreachable hosts, and a nameless `ts` video source taking its package folder's
 filename), the full yt-dlp

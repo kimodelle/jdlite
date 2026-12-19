@@ -11,4 +11,4 @@ Categories=Network;FileTransfer;Qt;
 Keywords=download;downloader;jdownloader;youtube;linkgrabber;manager;
 StartupNotify=true
 StartupWMClass=jdlite
-X-JDLite-Version=1.3.0
+X-JDLite-Version=1.4.0

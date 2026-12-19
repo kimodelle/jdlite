@@ -135,12 +135,19 @@ class SettingsDialog(QDialog):
                 "Enter a valid list, or clear the field to move every "
                 "grabbed link.")
         self.notify = _check("Show desktop notifications", settings.notify)
+        self.show_gui_when_headless = _check(
+            "Show the window while the headless agent runs",
+            settings.show_gui_when_headless,
+            "When you start the headless agent (jdlite agent serve), also "
+            "open the JDLite window so you can watch links arrive and "
+            "downloads run. Leave this off to run without a window.")
         for box in (self.folder_per_package, self.auto_start, self.clipboard_monitor,
                     self.clipboard_auto_start):
             form.addRow(box)
         form.addRow("Auto-move only these extensions", self.auto_move_extensions)
         form.addRow("", self.auto_move_extensions_error)
         form.addRow(self.notify)
+        form.addRow(self.show_gui_when_headless)
         form.addRow(QLabel(""))
         self.tray_enabled = _check("Show a tray icon", settings.tray_enabled)
         self.close_to_tray = _check("Close to tray instead of quitting", settings.close_to_tray)
@@ -428,6 +435,7 @@ class SettingsDialog(QDialog):
         updated.auto_move_extensions = extensions
         updated.auto_move_extensions_raw = None
         updated.notify = self.notify.isChecked()
+        updated.show_gui_when_headless = self.show_gui_when_headless.isChecked()
         updated.tray_enabled = self.tray_enabled.isChecked()
         updated.close_to_tray = self.close_to_tray.isChecked()
         updated.minimize_to_tray = self.minimize_to_tray.isChecked()

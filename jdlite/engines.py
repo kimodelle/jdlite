@@ -91,6 +91,9 @@ class JobOptions:
     #: File password for a hoster page, entered through the hand-off queue.
     #: Kept in memory only; never written to downloads.json.
     link_password: str = ""
+    #: Solved captcha widget response from the hand-off queue. Kept in memory
+    #: only; never written to downloads.json.
+    captcha_token: str = ""
     format_selector: str = ""
     #: Hoster plugin key (``takefile``/``exload``). The HTTP engine resolves
     #: the file page to a direct URL before it probes or downloads.

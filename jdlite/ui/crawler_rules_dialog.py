@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -29,8 +31,11 @@ from ..crawler_rules import (
     MAX_PATTERN,
     MAX_REPLACE,
     MAX_RULES,
+    SITE_SCRIPTS,
     CrawlerRule,
     RuleFileError,
+    builtin_script,
+    builtin_script_rule,
     parse_headers,
     read_rules_file,
     write_rules_file,
@@ -61,6 +66,19 @@ class CrawlerRuleEditDialog(QDialog):
         self.replace = QLineEdit(rule.replace)
         self.replace.setMaxLength(MAX_REPLACE)
         self.replace.setPlaceholderText(r"e.g. https://new.example.com/files/\1")
+        self.script = QComboBox()
+        self.script.addItem("None (URL rewrite / headers only)", "")
+        for key, script in SITE_SCRIPTS.items():
+            self.script.addItem(script.label, key)
+            self.script.setItemData(
+                self.script.count() - 1, script.description,
+                Qt.ItemDataRole.ToolTipRole)
+        index = self.script.findData(rule.script)
+        self.script.setCurrentIndex(index if index >= 0 else 0)
+        self.script.setToolTip(
+            "Run a built-in page flow for this website. The script detects "
+            "file errors, premium-only pages, captcha and the download "
+            "countdown, then resolves the download link.")
         self.headers = QPlainTextEdit(rule.headers_text())
         self.headers.setPlaceholderText("X-API-Key: …\nReferer: https://example.com/")
         self.headers.setFixedHeight(120)
@@ -69,21 +87,23 @@ class CrawlerRuleEditDialog(QDialog):
         form.addRow("Website / rule name", self.name)
         form.addRow("URL pattern", self.pattern)
         form.addRow("Replace with", self.replace)
+        form.addRow("Built-in site script", self.script)
         form.addRow("Request headers", self.headers)
         layout.addLayout(form)
 
         note = QLabel(
             "Each rule is one website scraping configuration. The first enabled "
-            "rule whose pattern matches supplies both the replacement and the "
-            "headers. The pattern is a Python regular expression matched anywhere "
-            "in the URL; <code>\\1</code> and other capture groups work in the "
-            "replacement. Leave the replacement empty to keep the URL, and put one "
-            "<code>Name: value</code> header per line. Header values are stored in "
-            "<code>settings.json</code>, saved link metadata in "
-            "<code>downloads.json</code>, and exported rule files in plain text. "
-            "JDLite's HTTP client does not forward headers when a redirect changes "
-            "origin; yt-dlp handles its own redirects. Add a rule for another "
-            "origin if it needs the headers."
+            "rule whose pattern matches supplies the replacement, the built-in "
+            "script and the headers. The pattern is a Python regular expression "
+            "matched anywhere in the URL; <code>\\1</code> and other capture "
+            "groups work in the replacement. Leave the replacement empty to keep "
+            "the URL, and put one <code>Name: value</code> header per line. A "
+            "built-in script runs that site's page flow for links matching the "
+            "pattern. Header values are stored in <code>settings.json</code>, "
+            "saved link metadata in <code>downloads.json</code>, and exported "
+            "rule files in plain text. JDLite's HTTP client does not forward "
+            "headers when a redirect changes origin; yt-dlp handles its own "
+            "redirects. Add a rule for another origin if it needs the headers."
         )
         note.setWordWrap(True)
         note.setProperty("dim", True)
@@ -116,6 +136,7 @@ class CrawlerRuleEditDialog(QDialog):
             pattern=self.pattern.text().strip(),
             replace=self.replace.text(),
             headers=headers,
+            script=str(self.script.currentData() or ""),
         )
 
 
@@ -148,10 +169,11 @@ class CrawlerRulesDialog(QDialog):
 
         intro = QLabel(
             "Each rule stores one website's scraping setup: a URL pattern selects "
-            "its links, an optional replacement rewrites them, and optional request "
-            "headers go with page checks, yt-dlp metadata and downloads. Rules run "
-            "in order; the first enabled match wins. Import and export use JSON "
-            "files, and exported header values are in plain text."
+            "its links, an optional replacement rewrites them, an optional built-in "
+            "script runs that site's page flow, and optional request headers go "
+            "with page checks, yt-dlp metadata and downloads. Rules run in order; "
+            "the first enabled match wins. Import and export use JSON files, and "
+            "exported header values are in plain text."
         )
         intro.setWordWrap(True)
         intro.setProperty("dim", True)
@@ -162,6 +184,18 @@ class CrawlerRulesDialog(QDialog):
         self.add_button = QPushButton("Add website…")
         self.add_button.setToolTip("Create a new website scraping configuration.")
         self.add_button.clicked.connect(self.add_rule)
+        self.add_script_button = QPushButton("Add script…")
+        self.add_script_button.setToolTip(
+            "Add a ready-to-use built-in site script, such as the Ex-Load "
+            "download script.")
+        script_menu = QMenu(self)
+        for key, script in SITE_SCRIPTS.items():
+            action = script_menu.addAction(script.label)
+            action.setToolTip(script.description)
+            action.triggered.connect(
+                lambda _checked=False, script_key=key:
+                self.add_builtin_script(script_key))
+        self.add_script_button.setMenu(script_menu)
         self.import_button = QPushButton("Import…")
         self.import_button.setToolTip(
             "Add website rules from a JSON export. Imported rules go to the end "
@@ -172,15 +206,16 @@ class CrawlerRulesDialog(QDialog):
             "Save all website rules as a JSON file. Header values are included in "
             "plain text.")
         self.export_button.clicked.connect(self.export_rules)
-        for button in (self.add_button, self.import_button, self.export_button):
+        for button in (self.add_button, self.add_script_button,
+                       self.import_button, self.export_button):
             toolbar.addWidget(button)
         toolbar.addStretch(1)
         layout.addLayout(toolbar)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels([
-            "On", "Website / rule", "URL pattern", "Replace with", "Headers",
-            "Settings",
+            "On", "Website / rule", "URL pattern", "Replace with",
+            "Script / headers", "Settings",
         ])
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(38)
@@ -203,8 +238,8 @@ class CrawlerRulesDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         self.empty_label = QLabel(
-            "No website rules yet. Choose Add website… or Import… to add the "
-            "first configuration."
+            "No website rules yet. Choose Add website…, Add script… or Import… "
+            "to add the first configuration."
         )
         self.empty_label.setWordWrap(True)
         self.empty_label.setProperty("dim", True)
@@ -256,20 +291,28 @@ class CrawlerRulesDialog(QDialog):
             holder_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
             holder_layout.addWidget(enabled)
             self.table.setCellWidget(row, 0, holder)
+            script = builtin_script(rule.script) if rule.script else None
+            header_names = ", ".join(rule.headers) if rule.headers else ""
+            if script and header_names:
+                script_headers = f"{script.label} · {header_names}"
+            elif script:
+                script_headers = script.label
+            else:
+                script_headers = header_names
             values = (
                 rule.name,
                 rule.pattern,
                 rule.replace,
-                ", ".join(rule.headers) if rule.headers else "",
+                script_headers,
             )
             for column, value in enumerate(values, start=1):
                 item = QTableWidgetItem(value)
                 if column in (2, 3):
                     item.setToolTip(value)
-                elif column == 4 and rule.headers:
+                elif column == 4 and (script or rule.headers):
                     item.setToolTip(
-                        "Header names only. Choose Configure… to see and edit "
-                        "the values.")
+                        "Built-in script and header names only. Choose "
+                        "Configure… to see and edit the settings.")
                 self.table.setItem(row, column, item)
             configure = QPushButton("Configure…")
             configure.setToolTip(f"Open settings for “{rule.name}”.")
@@ -314,6 +357,26 @@ class CrawlerRulesDialog(QDialog):
             self._rules.append(dialog.rule())
             self._refresh()
             self.table.selectRow(len(self._rules) - 1)
+
+    def add_builtin_script(self, key: str) -> None:
+        """Append a ready-to-use rule for a built-in site script."""
+        rule = builtin_script_rule(key)
+        if rule is None:
+            return
+        for index, existing in enumerate(self._rules):
+            if existing.enabled and existing.script == rule.script:
+                self.table.selectRow(index)
+                self._set_status(f"“{rule.name}” is already in the list.")
+                return
+        if len(self._rules) >= MAX_RULES:
+            QMessageBox.information(
+                self, "LinkCrawler rules",
+                f"Use at most {MAX_RULES} rules. Remove one before adding another.")
+            return
+        self._rules.append(rule)
+        self._refresh()
+        self.table.selectRow(len(self._rules) - 1)
+        self._set_status(f"Added {rule.name}.")
 
     def configure_rule(self, index: int) -> None:
         if index < 0 or index >= len(self._rules):

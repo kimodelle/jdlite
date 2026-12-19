@@ -5,6 +5,7 @@ import logging
 import threading
 from dataclasses import fields
 from pathlib import Path
+from typing import Callable
 
 from PyQt6.QtCore import QByteArray, QEvent, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
@@ -110,6 +111,9 @@ class MainWindow(QMainWindow):
         self.scheduler = scheduler
         self._colors = colors
         self._really_quit = False
+        # Set by the headless agent when this window is attached to its daemon.
+        self.headless_stop: Callable[[], None] | None = None
+        self.on_settings_saved: Callable[[], None] | None = None
         # The startup singleShot below owns the initial baseline; until it
         # runs, the first background text must be treated as pre-launch.
         self._clipboard_ready = False
@@ -460,10 +464,13 @@ class MainWindow(QMainWindow):
             self._tray.deleteLater()
             self._tray = None
 
-    def _show_window(self) -> None:
+    def show_window(self) -> None:
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def _show_window(self) -> None:
+        self.show_window()
 
     # ------------------------------------------------------------------ wiring
     def _connect_signals(self) -> None:
@@ -1187,7 +1194,8 @@ class MainWindow(QMainWindow):
             return
         self._log("info", f"{name}: captcha required")
         self.statusBar().showMessage(
-            f"{name}: solve the captcha in the browser, then import the session",
+            f"{name}: solve the captcha in the browser, then paste the cookies "
+            "or token",
             8000)
 
     def _on_challenge_opened(self, uid: str) -> None:
@@ -1222,11 +1230,12 @@ class MainWindow(QMainWindow):
                 "Browser opened — enter the file password in the panel.")
         elif opened:
             self.captcha_panel.set_message(
-                "Browser opened — solve the challenge, then paste the session.")
+                "Browser opened — solve the challenge, then paste the cookies "
+                "and/or response token.")
         else:
             self.captcha_panel.set_message(
                 "Could not open a browser. Open the link shown above yourself, "
-                "then paste the session.", error=True)
+                "then paste the cookies or response token.", error=True)
 
     def _resume_captcha(self, uid: str, session: str) -> None:
         error = self.manager.resume_challenge(uid, session)
@@ -1236,8 +1245,9 @@ class MainWindow(QMainWindow):
         found = self.manager.lookup(uid)
         name = found[1].display_name if found else "download"
         self.captcha_panel.clear_session()
+        self.captcha_panel.clear_token()
         self.captcha_panel.set_message("")
-        self.statusBar().showMessage(f"Session imported — resuming {name}", 6000)
+        self.statusBar().showMessage(f"Hand-off imported — resuming {name}", 6000)
 
     def _resume_password(self, uid: str, password: str) -> None:
         error = self.manager.resume_password(uid, password)
@@ -1275,6 +1285,12 @@ class MainWindow(QMainWindow):
         self._apply_settings_to_ui()
         if getattr(dialog.updated, "reset_layout_requested", False):
             self._reset_layout()
+        callback = self.on_settings_saved
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                log.warning("settings-saved callback failed", exc_info=True)
         self._log("info", "Settings saved")
 
     def _apply_settings_to_ui(self) -> None:
@@ -1469,6 +1485,13 @@ class MainWindow(QMainWindow):
             return
         self._save_ui()
         save_settings(self.settings)
+        stop = self.headless_stop
+        if stop is not None:
+            self.headless_stop = None
+            try:
+                stop()
+            except Exception:
+                log.warning("headless stop callback failed", exc_info=True)
         self._ui_timer.stop()
         self._clipboard_source.stop()
         self._folder_watch.stop()

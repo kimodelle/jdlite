@@ -5,6 +5,7 @@ import argparse
 import logging
 import os
 import platform
+import shlex
 import shutil
 import sys
 from logging.handlers import RotatingFileHandler
@@ -14,6 +15,7 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 
 from .accounts import AccountStore
+from .agent_log import default_agent_log
 from .archive import library_available, library_report, missing_tool_packages, tools_report
 from .config import (
     APP_ID,
@@ -325,15 +327,37 @@ class InstanceServer:
 
 
 # ------------------------------------------------------------------ main
+def create_gui_application(argv: list[str] | None = None) -> QApplication:
+    """Create the desktop QApplication with the shared identity and icon."""
+    QApplication.setDesktopFileName(APP_ID)
+    app = QApplication(list(argv) if argv is not None else [sys.argv[0]])
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_TITLE)
+    app.setOrganizationName(APP_TITLE)
+    app.setOrganizationDomain("jdlite.local")
+    app.setWindowIcon(app_icon())
+    app.setQuitOnLastWindowClosed(False)
+    return app
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:1] == ["agent"]:
+        from .agent_cli import agent_main
+
+        return agent_main(raw_argv[1:])
     parser = argparse.ArgumentParser(
         prog="jdlite",
         description=f"{APP_TITLE} — {APP_TAGLINE}",
+        epilog=("Headless agent control: jdlite agent --help. LLM quick start: "
+                "LLM.md beside the installed app (docs/LLM.md in the source tree)."),
     )
     parser.add_argument("urls", nargs="*", help="links, containers or files to grab")
     parser.add_argument("--check", action="store_true",
                         help="print an environment/package report and exit")
     parser.add_argument("--minimized", action="store_true", help="start hidden in the tray")
+    parser.add_argument("--socket", default=None,
+                        help="Unix socket path of a running headless agent")
     parser.add_argument("--theme", choices=("auto", "dark", "light"),
                         help="override the appearance for this run")
     parser.add_argument("--version", action="version", version=f"{APP_TITLE} {APP_VERSION}")
@@ -354,50 +378,103 @@ def main(argv: list[str] | None = None) -> int:
         print(environment_text(settings))
         return 0
 
-    QApplication.setDesktopFileName(APP_ID)
-    app = QApplication([sys.argv[0]])
-    app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName(APP_TITLE)
-    app.setOrganizationName(APP_TITLE)
-    app.setOrganizationDomain("jdlite.local")
-    app.setWindowIcon(app_icon())
-    app.setQuitOnLastWindowClosed(False)
+    from .agent_api import (
+        AgentError,
+        AgentLock,
+        active_agent_socket,
+        agent_socket_path,
+        rpc_call,
+    )
+
+    target_socket = active_agent_socket(args.socket)
+    if target_socket is not None:
+        info: dict = {}
+        try:
+            info = rpc_call("status", socket_path=target_socket, timeout=2.0)
+        except AgentError:
+            pass
+        if info.get("gui_window") and info.get("show_gui_when_headless"):
+            params = {"urls": list(args.urls)} if args.urls else {}
+            try:
+                shown = rpc_call("show_window", params,
+                                 socket_path=target_socket, timeout=2.0)
+            except AgentError as exc:
+                print(f"{APP_TITLE} could not show the headless agent window: "
+                      f"{exc.message}")
+                return 1
+            if not shown.get("shown") or not shown.get("gui_open"):
+                print(f"{APP_TITLE} could not show the headless agent window: "
+                      "the window did not open.")
+                return 1
+            if args.urls:
+                queued = shown.get("queued", len(args.urls))
+                print(f"{APP_TITLE} window shown; sent {queued} link(s) to it "
+                      "(the headless agent is running).")
+            else:
+                print(f"{APP_TITLE} window shown (the headless agent is running).")
+            return 0
+        stop_cmd = "jdlite agent call shutdown"
+        serve_cmd = "jdlite agent serve"
+        if target_socket != agent_socket_path():
+            socket_arg = shlex.quote(str(target_socket))
+            stop_cmd += f" --socket {socket_arg}"
+            serve_cmd += f" --socket {socket_arg}"
+        if info.get("show_gui_when_headless") and not info.get("gui_window"):
+            print(f"{APP_TITLE} headless agent is running without a window. "
+                  f"Stop it with `{stop_cmd}`, then start "
+                  f"`{serve_cmd}` again to open the window.")
+            return 1
+        print(f"{APP_TITLE} headless agent is already running. "
+              f"Stop it with `{stop_cmd}` before starting the GUI.")
+        return 1
+
+    app = create_gui_application()
 
     lock = InstanceServer(lambda urls: None)
     if lock.notify_running(args.urls):
         print(f"{APP_TITLE} is already running; sent {len(args.urls)} link(s) to it.")
         return 0
+    gui_lock = AgentLock()
+    try:
+        gui_lock.acquire()
+    except AgentError as exc:
+        print(f"{APP_TITLE} cannot start: {exc.message}")
+        return 1
+    try:
+        colors = apply_theme(app, settings.theme)
+        accounts = AccountStore()
+        stats = StatsTracker()
+        agent_log = default_agent_log()
+        manager = DownloadManager(settings, accounts, stats, agent_log=agent_log)
+        grabber = LinkGrabber(settings, accounts,
+                              store_path=config_dir() / GRABBER_FILE,
+                              agent_log=agent_log)
+        scheduler = Scheduler(ScheduleStore())
+        window = MainWindow(settings, accounts, stats, manager, grabber, scheduler, colors)
 
-    colors = apply_theme(app, settings.theme)
-    accounts = AccountStore()
-    stats = StatsTracker()
-    manager = DownloadManager(settings, accounts, stats)
-    grabber = LinkGrabber(settings, accounts,
-                          store_path=config_dir() / GRABBER_FILE)
-    scheduler = Scheduler(ScheduleStore())
-    window = MainWindow(settings, accounts, stats, manager, grabber, scheduler, colors)
+        def add_urls(urls: list[str]) -> None:
+            urls = [url for url in urls if url != "__show__"]
+            if urls:
+                window._analyze(urls)
+            window._show_window()
 
-    def add_urls(urls: list[str]) -> None:
-        urls = [url for url in urls if url != "__show__"]
-        if urls:
-            window._analyze(urls)
-        window._show_window()
+        lock.on_urls = add_urls
+        lock.listen()
+        app.aboutToQuit.connect(lock.stop)
 
-    lock.on_urls = add_urls
-    lock.listen()
-    app.aboutToQuit.connect(lock.stop)
+        manager.apply_speed_limit()
+        if args.minimized and window._tray is not None:
+            window.hide()
+        else:
+            window.show()
+        if args.urls:
+            add_urls(args.urls)
 
-    manager.apply_speed_limit()
-    if args.minimized and window._tray is not None:
-        window.hide()
-    else:
-        window.show()
-    if args.urls:
-        add_urls(args.urls)
-
-    app.setQuitOnLastWindowClosed(True)
-    return app.exec()
+        app.setQuitOnLastWindowClosed(True)
+        return app.exec()
+    finally:
+        gui_lock.release()
 
 
-__all__ = ["InstanceServer", "environment_report", "environment_text", "main",
-           "setup_logging", "data_dir"]
+__all__ = ["InstanceServer", "create_gui_application", "environment_report",
+           "environment_text", "main", "setup_logging", "data_dir"]

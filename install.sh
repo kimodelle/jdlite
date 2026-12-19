@@ -96,6 +96,7 @@ cp -a -- "$HERE/jdlite" "$APP_DIR/jdlite"
 find "$APP_DIR/jdlite" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 install -m 755 -- "$HERE/packaging/launch.py" "$APP_DIR/launch.py"
 printf '%s\n' "$VERSION" > "$APP_DIR/VERSION"
+install -m 644 -- "$HERE/docs/LLM.md" "$APP_DIR/LLM.md"
 install -m 644 -- "$HERE/assets/jdlite.svg" "$ICON_FILE"
 # Remove the menu item installed by older copies of this script.
 rm -f -- "$DESKTOP_DIR/jdlite.desktop" "$ICON_DIR/jdlite.svg"
@@ -127,6 +128,7 @@ fi
 
 echo "Installed $APP_TITLE $VERSION:"
 echo "  application  $APP_DIR"
+echo "  LLM guide    $APP_DIR/LLM.md"
 echo "  launcher     $LAUNCHER"
 echo "  desktop file $DESKTOP_FILE"
 case ":$PATH:" in
