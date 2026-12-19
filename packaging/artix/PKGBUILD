@@ -1,8 +1,8 @@
-# Artix/Arch package recipe for JDLite 1.3.0.
-# Build with packaging/build-packages.sh, or place jdlite-1.3.0.tar.gz next to
-# this file, export SOURCE_DATE_EPOCH=1797585198 and PACKAGER, then run makepkg.
+# Artix/Arch package recipe for JDLite 1.4.0.
+# Build with packaging/build-packages.sh, or place jdlite-1.4.0.tar.gz next to
+# this file, export SOURCE_DATE_EPOCH=1797667601 and PACKAGER, then run makepkg.
 pkgname=jdlite
-pkgver=1.3.0
+pkgver=1.4.0
 pkgrel=1
 pkgdesc="Native Qt download manager for Linux inspired by JDownloader"
 arch=('any')
@@ -18,7 +18,7 @@ optdepends=(
   'libarchive: built-in archive fallback'
 )
 source=("jdlite-$pkgver.tar.gz")
-sha256sums=('b4fc0d54984e5072de789971c4955bc45bf027570d202389b962b87e90a893b5')
+sha256sums=('fe4caa84c5f445e0d644fa5ba10f5bfad327552690c527cac4dfb639ef79e3a9')
 
 package() {
   install -d "$pkgdir/usr/lib/jdlite" "$pkgdir/usr/bin"
@@ -35,4 +35,8 @@ WRAPPER
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg"
   install -Dm644 "$srcdir/$pkgname-$pkgver/README.md" \
     "$pkgdir/usr/share/doc/jdlite/README.md"
+  install -Dm644 "$srcdir/$pkgname-$pkgver/docs/LLM.md" \
+    "$pkgdir/usr/lib/jdlite/LLM.md"
+  install -Dm644 "$srcdir/$pkgname-$pkgver/docs/LLM.md" \
+    "$pkgdir/usr/share/doc/jdlite/LLM.md"
 }

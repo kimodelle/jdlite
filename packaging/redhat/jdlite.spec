@@ -1,15 +1,15 @@
-# Red Hat/Fedora RPM recipe for JDLite 1.3.0.
+# Red Hat/Fedora RPM recipe for JDLite 1.4.0.
 # Build with packaging/build-packages.sh, which supplies the source archive
 # and reproducible-build environment.
 %global use_source_date_epoch_as_buildtime 1
 %global build_mtime_policy clamp_to_source_date_epoch
-%global source_date_epoch 1797585198
+%global source_date_epoch 1797667601
 %global _buildhost jdlite-build
 %global _docdir_fmt %{name}
 %global _binary_payload w19.zstdio
 
 Name:           jdlite
-Version:        1.3.0
+Version:        1.4.0
 Release:        1
 Summary:        Native Qt download manager for Linux inspired by JDownloader
 License:        Unspecified
@@ -46,6 +46,7 @@ install -Dm644 packaging/org.jdlite.JDLite.desktop \
   %{buildroot}%{_datadir}/applications/org.jdlite.JDLite.desktop
 install -Dm644 assets/jdlite.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg
+install -Dm644 docs/LLM.md %{buildroot}/usr/lib/jdlite/LLM.md
 find %{buildroot} -exec touch -h -d @%{source_date_epoch} {} +
 
 %files
@@ -53,8 +54,11 @@ find %{buildroot} -exec touch -h -d @%{source_date_epoch} {} +
 /usr/bin/jdlite
 %{_datadir}/applications/org.jdlite.JDLite.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.jdlite.JDLite.svg
-%doc README.md
+%doc README.md docs/LLM.md
 
 %changelog
+* Sat Dec 19 2026 kimodelle <277880656+kimodelle@users.noreply.github.com> - 1.4.0-1
+- Release JDLite 1.4.0.
+
 * Fri Dec 18 2026 kimodelle <277880656+kimodelle@users.noreply.github.com> - 1.3.0-1
 - Release JDLite 1.3.0.

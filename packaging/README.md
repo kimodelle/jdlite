@@ -1,7 +1,7 @@
 # Packaging recipes
 
-These recipes rebuild the JDLite 1.3.0 release packages. The recipes live on
-`main`; the application source comes from tag `v1.3.0`. Clone with tags
+These recipes rebuild the JDLite 1.4.0 release packages. The recipes live on
+`main`; the application source comes from tag `v1.4.0`. Clone with tags
 enabled (a normal clone does this; for a shallow clone run
 `git fetch --tags`).
 
@@ -21,9 +21,9 @@ Pass an output directory as the first argument to write elsewhere:
 
 The script writes the packages and `SHA256SUMS` to `dist/` by default. It
 checks that the native recipes match `common.sh`, creates a deterministic
-source archive from tag `v1.3.0`, verifies its pinned SHA-256 sum, and sets
-`SOURCE_DATE_EPOCH=1797585198` (the tag commit time). It uses the fixed work
-directory `/tmp/jdlite-package-build-1.3.0` with a lock, which keeps
+source archive from tag `v1.4.0`, verifies its pinned SHA-256 sum, and sets
+`SOURCE_DATE_EPOCH=1797667601` (the tag commit time). It uses the fixed work
+directory `/tmp/jdlite-package-build-1.4.0` with a lock, which keeps
 makepkg's embedded build path stable and stops concurrent builds.
 
 Requirements on the build machine:
@@ -45,13 +45,13 @@ Requirements on the build machine:
 To run one native recipe by hand, first create and check the source archive:
 
 ```sh
-git archive --format=tar --prefix=jdlite-1.3.0/ v1.3.0 |
-  gzip -n -9 > jdlite-1.3.0.tar.gz
-sha256sum jdlite-1.3.0.tar.gz
+git archive --format=tar --prefix=jdlite-1.4.0/ v1.4.0 |
+  gzip -n -9 > jdlite-1.4.0.tar.gz
+sha256sum jdlite-1.4.0.tar.gz
 ```
 
 Then use the archive as usual: copy `artix/PKGBUILD` and the archive into a
-directory and run `makepkg` with `SOURCE_DATE_EPOCH=1797585198` and `PACKAGER`
+directory and run `makepkg` with `SOURCE_DATE_EPOCH=1797667601` and `PACKAGER`
 set; extract the archive, copy `debian/` to `debian/` and run
 `dpkg-buildpackage -us -uc -b -d`; or copy the archive into `SOURCES/`, copy
 `redhat/jdlite.spec` into `SPECS/` and run

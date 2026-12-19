@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build JDLite 1.3.0 packages for Artix, Debian and Red Hat.
-# The source archive comes from tag v1.3.0. Output goes to dist/ by default;
+# Build JDLite 1.4.0 packages for Artix, Debian and Red Hat.
+# The source archive comes from tag v1.4.0. Output goes to dist/ by default;
 # pass another output directory as the first argument.
 set -euo pipefail
 
