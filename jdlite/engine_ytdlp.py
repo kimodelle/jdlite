@@ -549,6 +549,9 @@ class YtdlpJob(JobBase):
                 if line.startswith("ERROR"):
                     errors.append(line.replace("ERROR:", "").strip())
                 if line.startswith(("[ExtractAudio]", "[Merger]", "[VideoConvertor]")):
+                    # Downloading has ended; merge/remux work uses no network
+                    # connection even while the yt-dlp process is still alive.
+                    self._emit("connections", connections=0)
                     self._emit("log", level="info", message=line)
         finally:
             try:
@@ -557,6 +560,9 @@ class YtdlpJob(JobBase):
                 pass
         return_code = process.wait()
         self._process = None
+        # The transfer is over; any merge/remux or container retry now runs
+        # without a network connection.
+        self._emit("connections", connections=0)
         last_error = errors[-1] if errors else ""
         refused = any(self._container_error(error) for error in errors)
         return return_code, last_error, refused

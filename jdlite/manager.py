@@ -2046,7 +2046,8 @@ class DownloadManager(QObject):
                 self.linkUpdated.emit(uid)
                 return
             link.speed = float(payload.get("speed") or 0.0)
-            link.connections = int(payload.get("connections") or link.connections)
+            if "connections" in payload:
+                link.connections = int(payload.get("connections") or 0)
             if link.state != State.ACTIVE:
                 link.state = State.ACTIVE
             self.linkUpdated.emit(uid)
@@ -2059,10 +2060,13 @@ class DownloadManager(QObject):
                 link.name = name
             self.linkUpdated.emit(uid)
         elif kind == "connections":
-            if uid in self._stopped:
+            if uid in self._stopped or link.state not in (State.ACTIVE, State.QUEUED):
                 return
             payload = event[2]
-            link.connections = int(payload.get("connections") or 0)
+            connections = int(payload.get("connections") or 0)
+            if connections != link.connections:
+                link.connections = connections
+                self.linkUpdated.emit(uid)
         elif kind == "log":
             payload = event[2]
             self.logMessage.emit(str(payload.get("level") or "info"),

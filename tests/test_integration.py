@@ -1804,6 +1804,11 @@ with open(output, "wb") as handle:
         progress = [p for kind, p in events if kind == "progress"]
         self.assertTrue(progress, "no progress events")
         self.assertEqual(progress[-1]["downloaded"], len(b"fake-media" * 1024))
+        self.assertTrue(all(p.get("connections") == 1 for p in progress))
+        cleared = [p.get("connections") for kind, p in events
+                   if kind == "connections"]
+        self.assertEqual(cleared, [0],
+                         "yt-dlp must clear the connection count after transfer")
 
     def test_existing_destination_is_not_reused(self):
         fake = make_executable(self.tmp / "yt-dlp", FAKE_YTDLP)

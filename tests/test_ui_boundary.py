@@ -39,10 +39,12 @@ from jdlite.stats import StatsTracker  # noqa: E402
 from jdlite.theme import apply_theme  # noqa: E402
 from jdlite.ui.downloadview import (  # noqa: E402
     COL_COMMENT,
+    COL_CONNECTIONS,
     COL_FILE,
     COL_PROGRESS,
     COL_STATUS,
     PROGRESS_ROLE,
+    SORT_ROLE,
 )
 from jdlite.ui.mainwindow import MainWindow  # noqa: E402
 from jdlite.ui.settings_dialog import SettingsDialog  # noqa: E402
@@ -503,6 +505,105 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                              if target.exists() else [])
                 self.assertFalse(leftovers,
                                  "a failed extraction left payload files")
+
+    def test_connection_counts_are_visible_while_downloading(self):
+        payload = bytes(range(256)) * 8192  # 2 MiB = two 1 MiB segments
+        with (tempfile.TemporaryDirectory() as config_tmp,
+              tempfile.TemporaryDirectory() as tmp,
+              LocalServer(payload, chunk_delay=0.04) as server):
+            with self._window(tmp, Path(config_tmp) / "config",
+                              archive=False) as (window, manager):
+                manager.stop_all()
+                package = manager.add_package("ConnectionCount")
+                link = manager.add_link(package, url=server.url("/slow.bin"),
+                                        name="slow.bin", size=len(payload),
+                                        skip_duplicates=False)
+                self.assertIsNotNone(link)
+                self.assertEqual(
+                    window.tree.headerItem().text(COL_CONNECTIONS), "Connections")
+                window.tree.rebuild()
+
+                window._actions["start"].trigger()
+                deadline = time.time() + 15
+                while time.time() < deadline and not (
+                        link.state == State.ACTIVE and link.connections == 2):
+                    manager.tick()
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(link.state, State.ACTIVE)
+                self.assertEqual(link.connections, 2,
+                                 "two range workers should be active")
+                self.app.processEvents()
+
+                row = self._row(window, link.uid)
+                self.assertEqual(row.text(COL_CONNECTIONS), "2")
+                self.assertEqual(row.data(COL_CONNECTIONS, SORT_ROLE), 2)
+                self.assertIn("2 active connections",
+                              row.toolTip(COL_CONNECTIONS))
+                self.assertEqual(row.text(COL_STATUS), "Downloading",
+                                 "the connection count belongs in its own column")
+                package_row = window.tree._package_items[package.uid]
+                self.assertEqual(package_row.text(COL_CONNECTIONS), "2")
+                self.assertEqual(package_row.data(COL_CONNECTIONS, SORT_ROLE), 2)
+
+                window.tree.clearSelection()
+                row.setSelected(True)
+                self.app.processEvents()
+                self.assertEqual(window.detail_connections.caption.text(),
+                                 "Connections")
+                self.assertEqual(window.detail_connections.value.text(), "2")
+
+                deadline = time.time() + 5
+                while (time.time() < deadline
+                       and "2 connections" not in window.status_main.text()):
+                    manager.tick()
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.assertIn("2 connections", window.status_main.text())
+
+                deadline = time.time() + 15
+                while time.time() < deadline and link.state != State.FINISHED:
+                    manager.tick()
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(link.state, State.FINISHED)
+                manager.tick()
+                self.app.processEvents()
+                self.assertEqual(row.text(COL_CONNECTIONS), "")
+                self.assertEqual(package_row.text(COL_CONNECTIONS), "")
+                self.assertEqual(window.detail_connections.value.text(), "—")
+
+                # A selected package row must refresh the details strip when
+                # a child link's connection count changes.
+                extra = manager.add_package("Selected package")
+                first = manager.add_link(extra, url="https://example.invalid/a.bin",
+                                         name="a.bin", size=1000,
+                                         skip_duplicates=False)
+                second = manager.add_link(extra, url="https://example.invalid/b.bin",
+                                          name="b.bin", size=1000,
+                                          skip_duplicates=False)
+                first.state = State.ACTIVE
+                first.connections = 2
+                second.state = State.ACTIVE
+                second.connections = 1
+                window.tree.rebuild()
+                package_item = window.tree._package_items[extra.uid]
+                window.tree.clearSelection()
+                package_item.setSelected(True)
+                self.app.processEvents()
+                self.assertEqual(window.detail_connections.value.text(), "3")
+                first.connections = 4
+                manager.linkUpdated.emit(first.uid)
+                self.app.processEvents()
+                self.assertEqual(package_item.text(COL_CONNECTIONS), "5")
+                self.assertEqual(window.detail_connections.value.text(), "5",
+                                 "package selection details ignored the child update")
+
+                window._on_stats({"speed": 1024.0, "active": 1, "waiting": 0,
+                                  "remaining": 0, "connections": 1,
+                                  "running": True})
+                self.assertIn("1 connection", window.status_main.text())
+                self.assertNotIn("1 connections", window.status_main.text())
 
     def test_settings_offers_opt_in_ytdlp_page_probe(self):
         with tempfile.TemporaryDirectory() as tmp:

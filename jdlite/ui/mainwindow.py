@@ -394,14 +394,15 @@ class MainWindow(QMainWindow):
         frame.setVisible(False)
         layout = QHBoxLayout(frame)
         layout.setContentsMargins(12, 7, 12, 7)
-        layout.setSpacing(22)
+        layout.setSpacing(16)
         self.detail_name = InfoLabel("File", "")
         self.detail_host = InfoLabel("Host", "")
         self.detail_size = InfoLabel("Size", "")
         self.detail_status = InfoLabel("Status", "")
+        self.detail_connections = InfoLabel("Connections", "")
         self.detail_path = InfoLabel("Saved to", "")
         for label in (self.detail_name, self.detail_host, self.detail_size,
-                      self.detail_status, self.detail_path):
+                      self.detail_status, self.detail_connections, self.detail_path):
             label.setMaximumWidth(420)
             layout.addWidget(label, 1)
         self.detail_open = QPushButton("Open folder")
@@ -549,14 +550,15 @@ class MainWindow(QMainWindow):
         active = payload.get("active", 0)
         waiting = payload.get("waiting", 0)
         remaining = payload.get("remaining", 0)
-        connections = payload.get("connections", 0)
+        connections = int(payload.get("connections") or 0)
+        connection_word = "connection" if connections == 1 else "connections"
         challenges = int(payload.get("challenges") or 0)
         running = payload.get("running", True)
         captcha_note = (f"  ·  {challenges} captcha{'s' if challenges != 1 else ''} waiting"
                         if challenges else "")
         if active:
             text = (f"{format_speed(speed)}  ·  {active} active  ·  {waiting} waiting  ·  "
-                    f"{format_size(remaining)} left  ·  {connections} connection(s)"
+                    f"{format_size(remaining)} left  ·  {connections} {connection_word}"
                     + captcha_note)
         elif challenges and waiting <= challenges:
             text = f"Waiting for captcha — {challenges} link(s) need the browser"
@@ -1066,6 +1068,7 @@ class MainWindow(QMainWindow):
             self.details.setVisible(False)
             return
         self.details.setVisible(True)
+        connections = int(info.get("connections") or 0)
         if count == 1:
             self.detail_name.set_value(str(info.get("name") or "—"))
             self.detail_host.set_value(str(info.get("host") or "—"))
@@ -1074,6 +1077,7 @@ class MainWindow(QMainWindow):
             state = str(info.get("state") or "")
             error = str(info.get("error") or "")
             self.detail_status.set_value(state + (f" — {error}" if error else ""))
+            self.detail_connections.set_value(str(connections) if connections else "")
             self.detail_path.set_value(str(info.get("path") or "—"))
             self.detail_open.setEnabled(True)
         else:
@@ -1090,6 +1094,7 @@ class MainWindow(QMainWindow):
                 self.detail_status.set_value(f"{format_size(remaining)} left")
             else:
                 self.detail_status.set_value("Complete")
+            self.detail_connections.set_value(str(connections) if connections else "")
             self.detail_path.set_value("")
             self.detail_open.setEnabled(False)
 

@@ -484,10 +484,13 @@ class HttpJob(JobBase):
                 )
                 workers.append(thread)
                 thread.start()
-            self.connections = len(workers)
-            self._emit("connections", connections=len(workers))
+            self._set_connections(len(workers))
 
-            while any(thread.is_alive() for thread in workers):
+            while True:
+                live = sum(1 for thread in workers if thread.is_alive())
+                self._set_connections(live)
+                if not live:
+                    break
                 if self.stop.wait(0.2):
                     break
                 if self._no_ranges.is_set():
@@ -495,6 +498,7 @@ class HttpJob(JobBase):
                 self._maybe_emit_progress(size)
             for thread in workers:
                 thread.join(timeout=5)
+            self._set_connections(0)
 
             if self.cancelled.is_set():
                 raise JobCancelled("cancelled")
@@ -524,6 +528,7 @@ class HttpJob(JobBase):
                     raise JobStopped(self.pause_intent)
                 raise JobError(f"incomplete download ({format_size(missing)} missing)")
         finally:
+            self._set_connections(0)
             try:
                 os.close(fd)
             except OSError:
@@ -639,6 +644,13 @@ class HttpJob(JobBase):
 
     # ------------------------------------------------------------------ single stream
     def _download_stream(self, size: int | None) -> None:
+        self._set_connections(1)
+        try:
+            self._download_stream_once(size)
+        finally:
+            self._set_connections(0)
+
+    def _download_stream_once(self, size: int | None) -> None:
         try:
             self.part.unlink(missing_ok=True)
         except OSError:
@@ -818,6 +830,14 @@ class HttpJob(JobBase):
             self._save_meta()
         self._emit("progress", downloaded=done, size=size or self._size,
                    speed=self._speed, connections=self.connections)
+
+    def _set_connections(self, count: int) -> None:
+        """Publish the number of live worker connections."""
+        count = max(0, int(count))
+        if count == self.connections:
+            return
+        self.connections = count
+        self._emit("connections", connections=count)
 
     def _emit(self, kind: str, **payload: Any) -> None:
         with self._emit_lock:

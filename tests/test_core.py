@@ -248,6 +248,28 @@ class HttpJobTest(unittest.TestCase):
             job.run()
             self.assertEqual(sha(dest), PAYLOAD_HASH)
 
+    def test_connection_count_tracks_live_segment_workers(self):
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(BIG_PAYLOAD) as server:
+            dest = Path(tmp) / "counted.bin"
+            job = self._job(server.url("/file.bin"), dest, chunks=2)
+            job.run()
+            counts = [int(payload.get("connections") or 0)
+                      for kind, payload in job.events if kind == "connections"]
+            self.assertEqual(counts[0], 2)
+            self.assertEqual(counts[-1], 0)
+            self.assertEqual(counts, sorted(counts, reverse=True), counts)
+            self.assertEqual(job.connections, 0)
+
+    def test_single_stream_reports_one_connection(self):
+        with tempfile.TemporaryDirectory() as tmp, LocalServer(PAYLOAD, support_ranges=False) as server:
+            dest = Path(tmp) / "streamed.bin"
+            job = self._job(server.url("/file.bin"), dest, chunks=4)
+            job.run()
+            counts = [int(payload.get("connections") or 0)
+                      for kind, payload in job.events if kind == "connections"]
+            self.assertEqual(counts, [1, 0])
+            self.assertEqual(job.connections, 0)
+
     def test_empty_file_download(self):
         with tempfile.TemporaryDirectory() as tmp, LocalServer(b"") as server:
             dest = Path(tmp) / "empty.bin"

@@ -25,12 +25,19 @@ COL_HOST = 1
 COL_SIZE = 2
 COL_PROGRESS = 3
 COL_SPEED = 4
-COL_ETA = 5
-COL_STATUS = 6
-COL_ADDED = 7
-COL_COMMENT = 8
+COL_CONNECTIONS = 5
+COL_ETA = 6
+COL_STATUS = 7
+COL_ADDED = 8
+COL_COMMENT = 9
 
-HEADERS = ["File", "Host", "Size", "Progress", "Speed", "ETA", "Status", "Added", "Comment"]
+HEADERS = ["File", "Host", "Size", "Progress", "Speed", "Connections", "ETA",
+           "Status", "Added", "Comment"]
+COLUMN_WIDTHS = {
+    COL_FILE: 330, COL_HOST: 100, COL_SIZE: 85, COL_PROGRESS: 140,
+    COL_SPEED: 88, COL_CONNECTIONS: 96, COL_ETA: 68, COL_STATUS: 125,
+    COL_ADDED: 136, COL_COMMENT: 110,
+}
 
 SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -50,6 +57,17 @@ def link_status_style(link: Link, colors: dict[str, str]) -> tuple[str, str, str
         return link_status(link), colors["negative"], "error"
     return (link_status(link), state_color(colors, link.state),
             state_icon_name(link.state))
+
+
+def _set_connection_cell(item: QTreeWidgetItem, count: int) -> None:
+    """Show a row's live connection count in its own sortable column."""
+    count = max(0, int(count or 0))
+    item.setText(COL_CONNECTIONS, str(count) if count else "")
+    item.setData(COL_CONNECTIONS, SORT_ROLE, count)
+    item.setToolTip(
+        COL_CONNECTIONS,
+        f"{count} active connection{'s' if count != 1 else ''} (worker threads)"
+        if count else "")
 
 
 class SortItem(QTreeWidgetItem):
@@ -145,6 +163,9 @@ class DownloadTree(QTreeWidget):
 
         self.setColumnCount(len(HEADERS))
         self.setHeaderLabels(HEADERS)
+        self.headerItem().setToolTip(
+            COL_CONNECTIONS,
+            "Active download connections (one worker thread per connection)")
         self.setAlternatingRowColors(False)
         self.setUniformRowHeights(True)
         self.setRootIsDecorated(True)
@@ -163,10 +184,7 @@ class DownloadTree(QTreeWidget):
         header.setSectionsMovable(True)
         header.setHighlightSections(False)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        widths = {COL_FILE: 340, COL_HOST: 105, COL_SIZE: 85, COL_PROGRESS: 145,
-                  COL_SPEED: 90, COL_ETA: 70, COL_STATUS: 125, COL_ADDED: 138,
-                  COL_COMMENT: 110}
-        for column, width in widths.items():
+        for column, width in COLUMN_WIDTHS.items():
             header.resizeSection(column, width)
         header.setSectionResizeMode(COL_PROGRESS, QHeaderView.ResizeMode.Interactive)
         header.setSortIndicator(COL_ADDED, Qt.SortOrder.AscendingOrder)
@@ -256,10 +274,10 @@ class DownloadTree(QTreeWidget):
         item.setText(COL_SIZE, format_size(link.size))
         item.setText(COL_SPEED, format_speed(link.speed) if state == State.ACTIVE else "")
         item.setData(COL_SPEED, SORT_ROLE, link.speed)
+        connections = int(link.connections or 0) if state == State.ACTIVE else 0
+        _set_connection_cell(item, connections)
         item.setText(COL_ETA, format_eta(link.eta) if state == State.ACTIVE else "")
         item.setData(COL_ETA, SORT_ROLE, link.eta if link.eta is not None else -1)
-        if state == State.ACTIVE and link.connections:
-            status = f"{status} ({link.connections})"
         if state in (State.QUEUED, State.PAUSED) and link.progress:
             status = f"{status} {human_progress(link.progress)}"
         item.setText(COL_STATUS, status)
@@ -342,6 +360,9 @@ class DownloadTree(QTreeWidget):
         speed = sum(link.speed for link in package.links)
         item.setText(COL_SPEED, format_speed(speed) if speed else "")
         item.setData(COL_SPEED, SORT_ROLE, speed)
+        connections = sum(int(link.connections or 0) for link in package.links
+                          if link.state == State.ACTIVE)
+        _set_connection_cell(item, connections)
         item.setText(COL_ADDED, format_timestamp(package.added))
         item.setText(COL_COMMENT, package.comment)
         if package.folder:
@@ -360,9 +381,11 @@ class DownloadTree(QTreeWidget):
         package_item = self._package_items.get(package.uid)
         if package_item is not None:
             self._refresh_package(package_item, package)
-        if item.isSelected():
+        if item.isSelected() or (package_item is not None
+                                 and package_item.isSelected()):
             # The details strip must not keep a stale state (a late extraction
-            # failure, a retry) or stale progress for the selected row.
+            # failure, a retry) or stale progress for the selected row or
+            # selected package.
             self._emit_selection()
 
     def update_package(self, uid: str) -> None:
@@ -420,7 +443,8 @@ class DownloadTree(QTreeWidget):
 
     def _emit_selection(self) -> None:
         uids = self.selected_link_uids()
-        info: dict = {"count": len(uids), "size": 0, "remaining": 0, "speed": 0.0}
+        info: dict = {"count": len(uids), "size": 0, "remaining": 0, "speed": 0.0,
+                      "connections": 0}
         name = ""
         for uid in uids:
             found = self.manager.lookup(uid)
@@ -430,6 +454,9 @@ class DownloadTree(QTreeWidget):
             info["size"] += link.size or 0
             info["remaining"] += link.remaining or 0
             info["speed"] += link.speed
+            connections = (int(link.connections or 0)
+                           if link.state == State.ACTIVE else 0)
+            info["connections"] += connections
             if len(uids) == 1:
                 # A stale same-size file is not verified completion.
                 completed = 0 if link.state == State.UNVERIFIED else link.downloaded
@@ -440,7 +467,7 @@ class DownloadTree(QTreeWidget):
                     "path": link.path,
                     "state": link_status(link),
                     "error": link.extraction_error or link.error,
-                    "connections": link.connections,
+                    "connections": connections,
                     "eta": format_eta(link.eta),
                     "completed": completed,
                 })
@@ -547,10 +574,7 @@ class DownloadTree(QTreeWidget):
         menu.exec(self.header().mapToGlobal(position))
 
     def reset_columns(self) -> None:
-        widths = {COL_FILE: 340, COL_HOST: 105, COL_SIZE: 85, COL_PROGRESS: 145,
-                  COL_SPEED: 90, COL_ETA: 70, COL_STATUS: 125, COL_ADDED: 138,
-                  COL_COMMENT: 110}
-        for column, width in widths.items():
+        for column, width in COLUMN_WIDTHS.items():
             self.header().showSection(column)
             self.header().resizeSection(column, width)
 
@@ -591,6 +615,7 @@ class DownloadTree(QTreeWidget):
         return urls
 
 
-__all__ = ["COL_ADDED", "COL_COMMENT", "COL_ETA", "COL_FILE", "COL_HOST", "COL_PROGRESS",
-           "COL_SIZE", "COL_SPEED", "COL_STATUS", "DownloadTree", "HEADERS", "ProgressDelegate",
-           "SORT_ROLE", "SortItem", "link_status", "link_status_style"]
+__all__ = ["COL_ADDED", "COL_COMMENT", "COL_CONNECTIONS", "COL_ETA", "COL_FILE",
+           "COL_HOST", "COL_PROGRESS", "COL_SIZE", "COL_SPEED", "COL_STATUS",
+           "COLUMN_WIDTHS", "DownloadTree", "HEADERS", "ProgressDelegate", "SORT_ROLE",
+           "SortItem", "link_status", "link_status_style"]
