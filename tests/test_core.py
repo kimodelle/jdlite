@@ -1956,6 +1956,466 @@ with open(output, "wb") as handle:
             finally:
                 manager.shutdown()
 
+    def test_stop_links_holds_without_retrying_or_setting_an_error(self):
+        from unittest import mock
+
+        import jdlite.manager as manager_module
+        from jdlite.accounts import AccountStore
+        from jdlite.engines import JobError, JobStopped
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        started: list[object] = []
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.emit = kwargs.get("emit")
+                self.stop = threading.Event()
+                self.pause_intent = False
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.finalising = False
+
+            def request_stop(self, pause=False):
+                self.pause_intent = pause
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                started.append(self)
+                self.emit("progress", downloaded=4096, size=100000)
+                if self.stop.wait(5):
+                    raise JobStopped(self.pause_intent)
+                raise JobError("Ex-Load: You have to wait 23 hours")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(manager_module, "HttpJob", FakeJob), \
+                mock.patch.object(DownloadManager, "_store_path",
+                                  return_value=Path(tmp) / "downloads.json"):
+            manager = DownloadManager(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                StatsTracker())
+            try:
+                package = manager.add_package("Stopped")
+                link = manager.add_link(
+                    package, url="https://ex-load.com/abcdefghijkl/x.rar.html",
+                    name="x.rar", size=100000, host="Ex-Load")
+                link.meta["hoster"] = "exload"
+                manager.start_all()
+                manager.tick()
+                deadline = time.time() + 5
+                while time.time() < deadline and link.downloaded == 0:
+                    manager.tick()
+                    time.sleep(0.01)
+                self.assertEqual(link.state, State.ACTIVE)
+                self.assertEqual(len(started), 1)
+
+                manager.stop_links([link.uid])
+                self.assertEqual(link.state, State.QUEUED)
+                self.assertEqual(link.error, "")
+
+                # Late events from the halted job must not revive the link,
+                # add the wait-limit error, or start a second page request.
+                manager._events.put(("progress", link.uid,
+                                     {"downloaded": 5000, "size": 100000,
+                                      "speed": 7.0}))
+                manager._events.put(("failed", link.uid,
+                                     "Ex-Load: You have to wait 23 hours, 58 "
+                                     "minutes, 40 seconds till next download"))
+                deadline = time.time() + 0.8
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(len(started), 1,
+                                 "Stop must not start the link again")
+                self.assertEqual(link.state, State.QUEUED)
+                self.assertEqual(link.error, "")
+                self.assertEqual(link.downloaded, 5000)
+                self.assertNotIn("next_try", link.meta)
+                self.assertNotIn("attempts", link.meta)
+
+                # The hold survives a restart: loading must not start it.
+                manager.shutdown()
+                manager = DownloadManager(
+                    Settings(download_dir=tmp),
+                    AccountStore(Path(tmp) / "accounts.json"),
+                    StatsTracker())
+                restored = manager.lookup(link.uid)[1]
+                self.assertEqual(restored.state, State.QUEUED)
+                self.assertEqual(restored.error, "")
+                deadline = time.time() + 0.8
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(len(started), 1,
+                                 "Stop must survive a restart")
+
+                # A deliberate Start releases the stopped link.
+                manager.start_links([restored.uid])
+                deadline = time.time() + 5
+                while time.time() < deadline and len(started) < 2:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(len(started), 2)
+                self.assertEqual(restored.state, State.ACTIVE)
+            finally:
+                manager.shutdown()
+
+    def test_stop_links_holds_a_finalising_job_that_stops(self):
+        from unittest import mock
+
+        import jdlite.manager as manager_module
+        from jdlite.accounts import AccountStore
+        from jdlite.engines import JobError, JobStopped
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        started: list[object] = []
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.emit = kwargs.get("emit")
+                self.stop = threading.Event()
+                self.pause_intent = False
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.finalising = True
+
+            def request_stop(self, pause=False):
+                self.pause_intent = pause
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                started.append(self)
+                self.emit("progress", downloaded=4096, size=100000)
+                if self.stop.wait(5):
+                    self.finalising = False
+                    raise JobStopped(self.pause_intent)
+                raise JobError("timeout")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(manager_module, "HttpJob", FakeJob), \
+                mock.patch.object(DownloadManager, "_store_path",
+                                  return_value=Path(tmp) / "downloads.json"):
+            manager = DownloadManager(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                StatsTracker())
+            try:
+                package = manager.add_package("Finalising")
+                link = manager.add_link(
+                    package, url="https://example.test/finalising.bin",
+                    name="finalising.bin", size=100000)
+                manager.start_all()
+                manager.tick()
+                deadline = time.time() + 5
+                while time.time() < deadline and not started:
+                    manager.tick()
+                    time.sleep(0.01)
+                self.assertEqual(link.state, State.ACTIVE)
+
+                manager.stop_links([link.uid])
+                # A finalising job stays Active until its outcome is known.
+                self.assertNotIn(link.state, (State.PAUSED, State.QUEUED))
+                deadline = time.time() + 0.8
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(len(started), 1,
+                                 "stop during finalisation must not retry")
+                self.assertEqual(link.state, State.QUEUED)
+                self.assertEqual(link.error, "")
+            finally:
+                manager.shutdown()
+
+    def test_stop_links_leaves_non_running_states_alone(self):
+        from unittest import mock
+
+        from jdlite.accounts import AccountStore
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(DownloadManager, "_store_path",
+                                  return_value=Path(tmp) / "downloads.json"):
+            manager = DownloadManager(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                StatsTracker())
+            try:
+                package = manager.add_package("States")
+                paused = manager.add_link(
+                    package, url="https://example.test/paused.bin",
+                    name="paused.bin", skip_duplicates=False)
+                failed = manager.add_link(
+                    package, url="https://example.test/failed.bin",
+                    name="failed.bin", skip_duplicates=False)
+                waiting = manager.add_link(
+                    package, url="https://example.test/waiting.bin",
+                    name="waiting.bin", skip_duplicates=False)
+                paused.state = State.PAUSED
+                failed.state = State.FAILED
+                failed.error = "HTTP 404 - file is not available"
+                waiting.error = "wait limit reached"
+                waiting.meta["next_try"] = time.time() + 60
+                waiting.meta["attempts"] = 1
+
+                manager.stop_links([paused.uid, failed.uid, waiting.uid])
+                self.assertEqual(paused.state, State.PAUSED)
+                self.assertEqual(failed.state, State.FAILED)
+                self.assertEqual(failed.error, "HTTP 404 - file is not available")
+                self.assertEqual(waiting.state, State.QUEUED)
+                self.assertEqual(waiting.error, "")
+                self.assertEqual(waiting.meta.get("manual_stop"), True)
+                self.assertNotIn("next_try", waiting.meta)
+                self.assertNotIn("attempts", waiting.meta)
+
+                # The halted queued link stays halted while the queue runs.
+                manager._schedule()
+                self.assertEqual(waiting.state, State.QUEUED)
+            finally:
+                manager.shutdown()
+
+    def test_stop_all_holds_finalising_and_waiting_links(self):
+        from unittest import mock
+
+        import jdlite.manager as manager_module
+        from jdlite.accounts import AccountStore
+        from jdlite.engines import JobError, JobStopped
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        started: list[str] = []
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.url = url
+                self.emit = kwargs.get("emit")
+                self.stop = threading.Event()
+                self.pause_intent = False
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.finalising = True
+
+            def request_stop(self, pause=False):
+                self.pause_intent = pause
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                started.append(self.url)
+                self.emit("progress", downloaded=4096, size=100000)
+                if self.stop.wait(5):
+                    self.finalising = False
+                    raise JobStopped(self.pause_intent)
+                raise JobError("timeout")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(manager_module, "HttpJob", FakeJob), \
+                mock.patch.object(DownloadManager, "_store_path",
+                                  return_value=Path(tmp) / "downloads.json"):
+            settings = Settings(download_dir=tmp)
+            settings.max_concurrent = 1
+            settings.max_per_host = 1
+            manager = DownloadManager(
+                settings, AccountStore(Path(tmp) / "accounts.json"),
+                StatsTracker())
+            try:
+                package = manager.add_package("StopAllFinalising")
+                finalising = manager.add_link(
+                    package, url="https://example.test/finalising.bin",
+                    name="finalising.bin", size=100000, skip_duplicates=False)
+                waiting = manager.add_link(
+                    package, url="https://example.test/waiting-final.bin",
+                    name="waiting-final.bin", size=100000,
+                    skip_duplicates=False)
+                finalising_url, waiting_url = finalising.url, waiting.url
+                manager.start_all()
+                manager.tick()
+                deadline = time.time() + 5
+                while time.time() < deadline and (
+                        started.count(finalising_url) < 1
+                        or finalising.downloaded == 0):
+                    manager.tick()
+                    time.sleep(0.01)
+                self.assertEqual(started, [finalising_url])
+                self.assertEqual(finalising.state, State.ACTIVE)
+                self.assertEqual(waiting.state, State.QUEUED)
+
+                manager.stop_all()
+                # Finalising stays Active until its outcome; waiting is held.
+                self.assertNotIn(finalising.state, (State.PAUSED, State.QUEUED))
+                self.assertEqual(waiting.state, State.QUEUED)
+                self.assertEqual(waiting.error, "")
+                deadline = time.time() + 0.5
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(started, [finalising_url],
+                                 "Stop All must not retry the finalising link")
+                self.assertEqual(finalising.state, State.QUEUED)
+                self.assertEqual(waiting.state, State.QUEUED)
+                self.assertEqual(finalising.error, "")
+                self.assertEqual(waiting.error, "")
+
+                manager.start_links([finalising.uid])
+                deadline = time.time() + 5
+                while time.time() < deadline and not (
+                        started.count(finalising_url) >= 2
+                        and finalising.state == State.ACTIVE):
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(started.count(finalising_url), 2)
+                self.assertEqual(started.count(waiting_url), 0,
+                                 "the waiting link must not start with the first")
+                deadline = time.time() + 0.4
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(started.count(waiting_url), 0)
+                self.assertEqual(waiting.state, State.QUEUED)
+                self.assertEqual(waiting.error, "")
+            finally:
+                manager.shutdown()
+
+    def test_stop_all_holds_running_and_waiting_links(self):
+        from unittest import mock
+
+        import jdlite.manager as manager_module
+        from jdlite.accounts import AccountStore
+        from jdlite.engines import JobError, JobStopped
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        started: list[str] = []
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.url = url
+                self.emit = kwargs.get("emit")
+                self.stop = threading.Event()
+                self.pause_intent = False
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.finalising = False
+
+            def request_stop(self, pause=False):
+                self.pause_intent = pause
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                started.append(self.url)
+                self.emit("progress", downloaded=4096, size=100000)
+                if self.stop.wait(5):
+                    raise JobStopped(self.pause_intent)
+                raise JobError("timeout")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(manager_module, "HttpJob", FakeJob), \
+                mock.patch.object(DownloadManager, "_store_path",
+                                  return_value=Path(tmp) / "downloads.json"):
+            settings = Settings(download_dir=tmp)
+            settings.max_concurrent = 1
+            settings.max_per_host = 1
+            accounts = AccountStore(Path(tmp) / "accounts.json")
+            manager = DownloadManager(settings, accounts, StatsTracker())
+            try:
+                package = manager.add_package("StopAll")
+                running = manager.add_link(
+                    package, url="https://example.test/running.bin",
+                    name="running.bin", size=100000, skip_duplicates=False)
+                waiting = manager.add_link(
+                    package, url="https://example.test/waiting.bin",
+                    name="waiting.bin", size=100000, skip_duplicates=False)
+                running_url, waiting_url = running.url, waiting.url
+                manager.start_all()
+                manager.tick()
+                deadline = time.time() + 5
+                while time.time() < deadline and (
+                        started.count(running_url) < 1
+                        or running.downloaded == 0):
+                    manager.tick()
+                    time.sleep(0.01)
+                self.assertEqual(started, [running_url])
+                self.assertEqual(running.state, State.ACTIVE)
+                self.assertEqual(waiting.state, State.QUEUED)
+
+                manager.stop_all()
+                self.assertEqual(running.state, State.QUEUED)
+                self.assertEqual(waiting.state, State.QUEUED)
+                self.assertEqual(running.error, "")
+                self.assertEqual(waiting.error, "")
+
+                # Late events from the old job must not change either link.
+                manager._events.put(("failed", running.uid,
+                                     "Ex-Load: You have to wait 23 hours"))
+                manager._events.put(("progress", running.uid,
+                                     {"downloaded": 5000, "size": 100000,
+                                      "speed": 7.0}))
+                deadline = time.time() + 0.5
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(started, [running_url],
+                                 "Stop All must not start the waiting link")
+                self.assertEqual(running.state, State.QUEUED)
+                self.assertEqual(waiting.state, State.QUEUED)
+                self.assertEqual(running.error, "")
+                self.assertEqual(waiting.error, "")
+
+                # Both holds survive a restart; Start releases only the link
+                # named in the call.
+                manager.shutdown()
+                manager = DownloadManager(settings, accounts, StatsTracker())
+                restored_running = manager.lookup(running.uid)[1]
+                restored_waiting = manager.lookup(waiting.uid)[1]
+                self.assertEqual(restored_running.state, State.QUEUED)
+                self.assertEqual(restored_waiting.state, State.QUEUED)
+                self.assertEqual(restored_running.error, "")
+                self.assertEqual(restored_waiting.error, "")
+                deadline = time.time() + 0.5
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(started, [running_url],
+                                 "Stop All holds must survive a restart")
+
+                manager.start_links([restored_running.uid])
+                deadline = time.time() + 5
+                while time.time() < deadline and not (
+                        started.count(running_url) >= 2
+                        and restored_running.state == State.ACTIVE):
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(started.count(running_url), 2)
+                self.assertEqual(started.count(waiting_url), 0,
+                                 "the waiting link must not start with the first")
+                self.assertEqual(restored_running.state, State.ACTIVE)
+                deadline = time.time() + 0.5
+                while time.time() < deadline:
+                    manager.tick()
+                    time.sleep(0.02)
+                self.assertEqual(started.count(waiting_url), 0)
+                self.assertEqual(restored_waiting.state, State.QUEUED)
+                self.assertEqual(restored_waiting.error, "")
+            finally:
+                manager.shutdown()
+
     def test_stop_all_at_completion_boundary_keeps_single_output(self):
         from jdlite.accounts import AccountStore
         from jdlite.manager import DownloadManager

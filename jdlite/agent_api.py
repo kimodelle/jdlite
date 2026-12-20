@@ -544,7 +544,7 @@ METHODS: dict[str, dict[str, Any]] = {
         },
     },
     "stop": {
-        "summary": "Stop all downloads, or only the links in uids. Partial files stay on disk.",
+        "summary": "Stop all downloads, or only the links in uids. Partial files stay on disk. Stopped links stay Queued without an error until a later start.",
         "params": {
             "uids": _param("array[string]", "Download link UIDs; omit for all links."),
         },

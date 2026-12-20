@@ -41,6 +41,8 @@ log = logging.getLogger(__name__)
 
 FILE_RETRIES = 2  # retries of a whole link, on top of per-connection retries
 _MAX_REMEMBERED_ROOTS = 32
+#: Link meta flag for a link stopped by hand and held in Queued until Start.
+_MANUAL_STOP_META = "manual_stop"
 _ORPHAN_TEMP_FRAGMENT = re.compile(r"\.part-Frag\d+$")
 
 
@@ -391,6 +393,9 @@ class DownloadManager(QObject):
         self._events: queue.Queue = queue.Queue()
         self._results: dict[str, tuple[str, int, dict]] = {}
         self._settled: set[str] = set()
+        #: Links the user stopped by hand. They stay Queued without an error,
+        #: but the scheduler must not start them again until a deliberate Start.
+        self._stopped: set[str] = set()
         self._running = True
         self._taken_paths: set[str] = set()
         #: Completed payload paths that must never be cleaned as temp files,
@@ -523,6 +528,11 @@ class DownloadManager(QObject):
                     # explicit decision (and never re-fetch a deleted payload).
                     link.state = State.OFFLINE
                     link.error = "file is missing"
+                if link.state == State.QUEUED and link.meta.get(_MANUAL_STOP_META):
+                    # A manual Stop survives a restart until a deliberate Start.
+                    self._stopped.add(link.uid)
+                elif link.meta.pop(_MANUAL_STOP_META, None) is not None:
+                    self._dirty = True
                 if (link.path and link.state in (State.FINISHED, State.UNVERIFIED,
                                                  State.SKIPPED)
                         and Path(link.path).exists()):
@@ -790,6 +800,7 @@ class DownloadManager(QObject):
         if token:
             self._link_captcha_tokens[uid] = token
         self._challenges.pop(uid, None)
+        self._release_stopped(link)
         link.meta.pop("challenge", None)
         link.error = ""
         link.state = State.QUEUED
@@ -834,6 +845,7 @@ class DownloadManager(QObject):
             return "That password is too long."
         self._link_passwords[uid] = value
         self._challenges.pop(uid, None)
+        self._release_stopped(link)
         link.meta.pop("challenge", None)
         link.error = ""
         link.state = State.QUEUED
@@ -1431,19 +1443,15 @@ class DownloadManager(QObject):
         self._settle_results()
         self._running = False
         self._dirty = True
-        for uid, job in list(self._jobs.items()):
-            found = self._index.get(uid)
-            if found and found[1].state in self.NON_PAUSABLE_STATES:
+        for uid in list(self._jobs):
+            self._stop_link(uid)
+        # Waiting links have no job to stop. Hold every non-terminal link the
+        # queue could schedule; otherwise a later Start of one link would also
+        # let links that were waiting Queued run again.
+        for _package, link in list(self._index.values()):
+            if link.uid in self._jobs:
                 continue
-            if self._is_finalising(job):
-                job.request_stop(pause=False)
-                continue
-            job.request_stop(pause=False)
-            self._settle_results()
-            found = self._index.get(uid)
-            if found and found[1].state in self.NON_PAUSABLE_STATES:
-                continue
-            self._set_state(uid, State.QUEUED)
+            self._stop_link(link.uid)
         self._settle_results()
         self.logMessage.emit("info", "Downloads stopped")
 
@@ -1469,6 +1477,59 @@ class DownloadManager(QObject):
     def _is_finalising(job) -> bool:
         """True while valid bytes are being published but no result exists yet."""
         return bool(getattr(job, "finalising", False)) and getattr(job, "completed", None) is None
+
+    def _release_stopped(self, link: Link) -> None:
+        """Release a manual Stop so Start, completion or removal can proceed."""
+        self._stopped.discard(link.uid)
+        if link.meta.pop(_MANUAL_STOP_META, None) is not None:
+            self._dirty = True
+
+    def _mark_stopped(self, link: Link) -> None:
+        """Hold a user-stopped link in Queued until a deliberate Start.
+
+        The queue may stay running for other links, so Queued alone is not
+        enough: without this hold the scheduler would fetch the page again
+        and a wait-limit error from that retry would replace the clean
+        stopped state.  A stopped link shows no error and no retry timer.
+        The flag is saved in meta so a restart keeps the link stopped.
+        """
+        self._stopped.add(link.uid)
+        link.meta[_MANUAL_STOP_META] = True
+        link.error = ""
+        link.meta.pop("next_try", None)
+        link.meta.pop("attempts", None)
+        self._dirty = True
+
+    def _stop_link(self, uid: str) -> None:
+        """Stop one Active or Queued link and hold it until a later Start."""
+        found = self._index.get(uid)
+        if not found:
+            return
+        _package, link = found
+        if link.state not in (State.ACTIVE, State.QUEUED):
+            return
+        job = self._jobs.get(uid)
+        if job is not None:
+            if self._is_finalising(job):
+                # Hold the link but keep Active while the last bytes are
+                # published: done must still settle as Finished. If the
+                # final check stops instead, the held stopped event moves
+                # the link to Queued without a retry or an error.
+                self._mark_stopped(link)
+                job.request_stop(pause=False)
+                return
+            job.request_stop(pause=False)
+            self._settle_results()
+            found = self._index.get(uid)
+            if not found:
+                return
+            _package, link = found
+            if link.state not in (State.ACTIVE, State.QUEUED):
+                return
+        if link.uid in self._stopped and link.state == State.QUEUED:
+            return
+        self._mark_stopped(link)
+        self._set_state(uid, State.QUEUED)
 
     def pause_links(self, uids: list[str]) -> None:
         # Apply a completion that is already queued: a pause at the completion
@@ -1496,20 +1557,7 @@ class DownloadManager(QObject):
         self._drain_events(10000)
         self._settle_results()
         for uid in uids:
-            found = self._index.get(uid)
-            if found and found[1].state in self.NON_PAUSABLE_STATES:
-                continue
-            job = self._jobs.get(uid)
-            if job:
-                if self._is_finalising(job):
-                    job.request_stop(pause=False)
-                    continue
-                job.request_stop(pause=False)
-                self._settle_results()
-            found = self._index.get(uid)
-            if found and found[1].state in self.NON_PAUSABLE_STATES:
-                continue
-            self._set_state(uid, State.QUEUED)
+            self._stop_link(uid)
         self._settle_results()
 
     def force_start(self, uids: list[str]) -> None:
@@ -1528,6 +1576,9 @@ class DownloadManager(QObject):
     def _queue_link(self, link: Link, *, allow_queued: bool = False,
                     priority: int | None = None) -> bool:
         """Queue a link for a deliberate start, remembering verification intent."""
+        # An explicit Start releases a manual Stop on this link, including
+        # Start All on a Queued link held by an earlier Stop.
+        self._release_stopped(link)
         states = (State.PAUSED, State.FAILED, State.OFFLINE, State.UNVERIFIED)
         if allow_queued:
             states += (State.QUEUED,)
@@ -1608,6 +1659,7 @@ class DownloadManager(QObject):
                     thread.join(timeout=2.0)
                 self._threads.pop(uid, None)
             self._settled.discard(uid)
+            self._release_stopped(link)
             self._results.pop(uid, None)
             self._notified_failures.discard(uid)
             if delete_files and link.path:
@@ -1967,6 +2019,19 @@ class DownloadManager(QObject):
                              "challenge", "password")):
             return
 
+        # A link stopped by the user stays Queued without an error. Events from
+        # the job that was winding down must not restart it, mark a failure or
+        # open a challenge; a real completion (done) is still applied below.
+        if uid in self._stopped and kind in (
+                "stopped", "cancelled", "failed", "failed_password",
+                "challenge", "password"):
+            if link.state == State.ACTIVE:
+                # Stop arrived while the last bytes were being finalised and
+                # the job then aborted (or stopped) instead of completing.
+                # Apply the clean Queued state now; the hold blocks a retry.
+                self._set_state(uid, State.QUEUED)
+            return
+
         if kind == "progress":
             if link.state not in (State.ACTIVE, State.QUEUED):
                 return
@@ -1974,6 +2039,12 @@ class DownloadManager(QObject):
             link.downloaded = int(payload.get("downloaded") or 0)
             if payload.get("size"):
                 link.size = int(payload["size"])
+            if uid in self._stopped:
+                # Keep the last progress bytes but do not revive a stopped link.
+                link.speed = 0.0
+                link.connections = 0
+                self.linkUpdated.emit(uid)
+                return
             link.speed = float(payload.get("speed") or 0.0)
             link.connections = int(payload.get("connections") or link.connections)
             if link.state != State.ACTIVE:
@@ -1988,6 +2059,8 @@ class DownloadManager(QObject):
                 link.name = name
             self.linkUpdated.emit(uid)
         elif kind == "connections":
+            if uid in self._stopped:
+                return
             payload = event[2]
             link.connections = int(payload.get("connections") or 0)
         elif kind == "log":
@@ -2174,6 +2247,8 @@ class DownloadManager(QObject):
                 break
             if link.uid in self._jobs:
                 continue
+            if link.uid in self._stopped:
+                continue
             if float(link.meta.get("next_try") or 0) > now:
                 continue
             host_limit = host_limit_default
@@ -2354,6 +2429,7 @@ class DownloadManager(QObject):
 
     def _on_done(self, package: Package, link: Link, path: str, size: int,
                  meta: dict) -> None:
+        self._release_stopped(link)
         link.meta.pop("verify", None)
         link.state = State.FINISHED
         previous_path = link.path

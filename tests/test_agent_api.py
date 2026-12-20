@@ -336,6 +336,161 @@ class AgentAPITest(unittest.TestCase):
             self.assertEqual(cleaned["status"]["links"], 0)
             self.assertEqual(cleaned["status"]["counts"]["failed"], 0)
 
+    def test_stop_with_uids_does_not_retry_the_link(self):
+        from jdlite.engines import JobError, JobStopped
+
+        api, _log = self._api()
+        started: list[object] = []
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.emit = kwargs.get("emit")
+                self.stop = threading.Event()
+                self.pause_intent = False
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.finalising = False
+
+            def request_stop(self, pause=False):
+                self.pause_intent = pause
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                started.append(self)
+                self.emit("progress", downloaded=4096, size=100000)
+                if self.stop.wait(5):
+                    raise JobStopped(self.pause_intent)
+                raise JobError("Ex-Load: You have to wait 23 hours")
+
+        with mock.patch("jdlite.manager.HttpJob", FakeJob):
+            package = api.manager.add_package("Stop")
+            link = api.manager.add_link(
+                package, url="https://ex-load.com/abcdefghijkl/x.rar.html",
+                name="x.rar", size=100000, host="Ex-Load")
+            link.meta["hoster"] = "exload"
+            api.dispatch("start", {"uids": [link.uid]})
+            deadline = time.time() + 5
+            while time.time() < deadline and link.downloaded == 0:
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(link.state, State.ACTIVE)
+            self.assertEqual(len(started), 1)
+
+            stopped = api.dispatch("stop", {"uids": [link.uid]})
+            self.assertEqual(stopped["affected"], 1)
+            item = api.dispatch(
+                "downloads_list", {"uids": [link.uid]}
+            )["packages"][0]["links"][0]
+            self.assertEqual(item["state"], State.QUEUED)
+            self.assertEqual(item["error"], "")
+
+            # Wait past the old retry delay and pump events: no new job may
+            # start and no wait-limit error may replace the stopped state.
+            deadline = time.time() + 0.8
+            while time.time() < deadline:
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(len(started), 1)
+            item = api.dispatch(
+                "downloads_list", {"uids": [link.uid]}
+            )["packages"][0]["links"][0]
+            self.assertEqual(item["state"], State.QUEUED)
+            self.assertEqual(item["error"], "")
+
+            api.dispatch("start", {"uids": [link.uid]})
+            deadline = time.time() + 5
+            while time.time() < deadline and len(started) < 2:
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(len(started), 2)
+            self.assertEqual(link.state, State.ACTIVE)
+
+    def test_stop_all_holds_running_and_waiting_links(self):
+        from jdlite.engines import JobError, JobStopped
+
+        api, _log = self._api(max_concurrent=1, max_per_host=1)
+        started: list[str] = []
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.url = url
+                self.emit = kwargs.get("emit")
+                self.stop = threading.Event()
+                self.pause_intent = False
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.finalising = False
+
+            def request_stop(self, pause=False):
+                self.pause_intent = pause
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                started.append(self.url)
+                self.emit("progress", downloaded=4096, size=100000)
+                if self.stop.wait(5):
+                    raise JobStopped(self.pause_intent)
+                raise JobError("timeout")
+
+        with mock.patch("jdlite.manager.HttpJob", FakeJob):
+            package = api.manager.add_package("StopAll")
+            running = api.manager.add_link(
+                package, url="https://example.test/running.bin",
+                name="running.bin", size=100000, skip_duplicates=False)
+            waiting = api.manager.add_link(
+                package, url="https://example.test/waiting.bin",
+                name="waiting.bin", size=100000, skip_duplicates=False)
+            running_url, waiting_url = running.url, waiting.url
+            api.dispatch("start")
+            deadline = time.time() + 5
+            while time.time() < deadline and (
+                    started.count(running_url) < 1 or running.downloaded == 0):
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(started, [running_url])
+            self.assertEqual(running.state, State.ACTIVE)
+            self.assertEqual(waiting.state, State.QUEUED)
+
+            stopped = api.dispatch("stop")
+            self.assertTrue(stopped["all"])
+            self.assertEqual(stopped["affected"], 2)
+            items = api.dispatch("downloads_list")["packages"][0]["links"]
+            by_uid = {item["uid"]: item for item in items}
+            self.assertEqual(by_uid[running.uid]["state"], State.QUEUED)
+            self.assertEqual(by_uid[running.uid]["error"], "")
+            self.assertEqual(by_uid[waiting.uid]["state"], State.QUEUED)
+            self.assertEqual(by_uid[waiting.uid]["error"], "")
+            deadline = time.time() + 0.5
+            while time.time() < deadline:
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(started, [running_url])
+
+            api.dispatch("start", {"uids": [running.uid]})
+            deadline = time.time() + 5
+            while time.time() < deadline and not (
+                    started.count(running_url) >= 2
+                    and running.state == State.ACTIVE):
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(started.count(running_url), 2)
+            self.assertEqual(started.count(waiting_url), 0)
+            deadline = time.time() + 0.4
+            while time.time() < deadline:
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(started.count(waiting_url), 0)
+            self.assertEqual(waiting.state, State.QUEUED)
+            self.assertEqual(waiting.error, "")
+
     def test_plugin_failures_are_logged_by_checker_and_manager(self):
         api, log = self._api()
         analyzer = Analyzer(api.settings, api.accounts, lambda *a, **k: None,

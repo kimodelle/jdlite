@@ -87,8 +87,12 @@ jdlite agent call shutdown
   `start` defaults to `settings.auto_start`; `false` stages links as paused.
 - `downloads_list` (`list_downloads`) filters by `state`, `uids` and `limit`.
   Control links with `start`, `pause`, `stop` and `force_start` (all links, or
-  `{"uids":[...]}`). Use `remove_finished`, `remove_downloads` (optional
-  `delete_files`) and `clean_errors` to clean the queue.
+  `{"uids":[...]}`). `stop` without `uids` acts as Stop All and holds every
+  Active or Queued link; paused, failed, offline, unverified and challenged
+  links stay unchanged. A stopped link stays Queued without an error and is
+  not retried until a later `start`; this holds after a restart. Use
+  `remove_finished`, `remove_downloads` (optional `delete_files`) and
+  `clean_errors` to clean the queue.
 
 ## Configuration, challenges and logs
 

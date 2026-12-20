@@ -582,8 +582,10 @@ Main methods (see `jdlite agent methods` for every parameter and alias):
   links as paused. `remove_grabbed` and `clear_grabber` manage the grabber.
 - `downloads_list` (`list_downloads`) filters by `state`, `uids` or `limit`.
   `start`, `pause`, `stop` and `force_start` act on all links or on `uids`;
-  `remove_downloads` (`remove`, optional `delete_files`), `remove_finished` and
-  `clean_errors` clean the queue.
+  `stop` without `uids` acts as Stop All and holds every Active or Queued
+  link. A stopped link stays **Queued** with no error and is not retried
+  until a later `start`. `remove_downloads` (`remove`, optional
+  `delete_files`), `remove_finished` and `clean_errors` clean the queue.
 - `challenges` lists captcha, browser-session and file-password waits.
   `resume_challenge` takes cookie text and/or a widget token in `input` (or
   `session`), `resume_password` takes a file password, and `skip_challenge`
@@ -743,7 +745,12 @@ owner is active.
    application or after a crash. A truncated or damaged part is detected and
    downloaded again instead of being finalised. A pause or stop that arrives
    after the bytes are complete settles the link as Finished with its single
-   output; it is never re-queued into another copy.
+   output; it is never re-queued into another copy. Stop and Stop All act on
+   Active and Queued links and hold each one in **Queued** with no error until
+   an explicit Start, also after a restart; links already paused, failed,
+   offline, unverified or waiting for a challenge stay unchanged. A finalising
+   job stays Active until its outcome: complete bytes settle as Finished,
+   otherwise the stopped link is held in Queued.
    Temp files live beside the final file, inside the download folder (or the
    package's custom folder). A successful download deletes its temp files,
    including a leftover `.part.json.tmp` from an interrupted resume-map write.
