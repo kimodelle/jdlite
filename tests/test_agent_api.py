@@ -37,7 +37,7 @@ from jdlite.agent_api import (  # noqa: E402
 )
 from jdlite.agent_cli import _create_headless_window, agent_main  # noqa: E402
 from jdlite.agent_log import AgentLog  # noqa: E402
-from jdlite.config import Settings, load_settings, save_settings  # noqa: E402
+from jdlite.config import APP_VERSION, Settings, load_settings, save_settings  # noqa: E402
 from jdlite.extractor import Analyzer  # noqa: E402
 from jdlite.models import State  # noqa: E402
 
@@ -141,7 +141,7 @@ class AgentAPITest(unittest.TestCase):
         challenge_params = methods["resume_challenge"]["params"]
         self.assertIn("session", challenge_params)
         self.assertNotIn("required", challenge_params["input"])
-        self.assertEqual(api.dispatch("ping")["version"], "1.4.0")
+        self.assertEqual(api.dispatch("ping")["version"], APP_VERSION)
         self.assertTrue(api.dispatch("ping")["ok"])
 
     def test_socket_path_defaults(self):

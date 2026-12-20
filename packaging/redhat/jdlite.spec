@@ -1,15 +1,15 @@
-# Red Hat/Fedora RPM recipe for JDLite 1.4.0.
+# Red Hat/Fedora RPM recipe for JDLite 1.5.0.
 # Build with packaging/build-packages.sh, which supplies the source archive
 # and reproducible-build environment.
 %global use_source_date_epoch_as_buildtime 1
 %global build_mtime_policy clamp_to_source_date_epoch
-%global source_date_epoch 1797667601
+%global source_date_epoch 1797758187
 %global _buildhost jdlite-build
 %global _docdir_fmt %{name}
 %global _binary_payload w19.zstdio
 
 Name:           jdlite
-Version:        1.4.0
+Version:        1.5.0
 Release:        1
 Summary:        Native Qt download manager for Linux inspired by JDownloader
 License:        Unspecified
@@ -59,6 +59,9 @@ find %{buildroot} -exec touch -h -d @%{source_date_epoch} {} +
 %doc README.md docs/LLM.md requirements.txt
 
 %changelog
+* Sun Dec 20 2026 kimodelle <277880656+kimodelle@users.noreply.github.com> - 1.5.0-1
+- Release JDLite 1.5.0.
+
 * Sat Dec 19 2026 kimodelle <277880656+kimodelle@users.noreply.github.com> - 1.4.0-1
 - Release JDLite 1.4.0.
 

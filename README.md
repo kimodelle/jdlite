@@ -8,7 +8,7 @@ multi-connection, resumable transfers.
 It is a real Qt application (PyQt6), so it uses the desktop palette — Breeze
 Dark on Plasma — needs no JVM, and starts in well under a second.
 
-Current release: **1.4.0**. Run `jdlite --version` (or `./install.sh --version`)
+Current release: **1.5.0**. Run `jdlite --version` (or `./install.sh --version`)
 to print the installed version.
 
 For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
@@ -18,7 +18,20 @@ For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
 
 ![JDLite LinkGrabber](docs/linkgrabber.png)
 
-## Release notes — 1.4.0
+## Release notes — 1.5.0
+
+- **Live connection counts.** The Downloads list has a sortable **Connections**
+  column for running links and packages. The details strip and status bar show
+  the selected link count and the total active connections. Counts come only
+  from engine events; yt-dlp clears its count while it remuxes streams.
+- **Stopped links wait for Start.** **Stop** and **Stop All** hold links until
+  an explicit **Start**. Late events from a stopped job cannot change a
+  restarted link, and Start during a finishing Stop starts the link.
+- **Saved layout migration.** Older 9-column layouts no longer hide the new
+  **Connections** column. The window still restores the other saved layout
+  state.
+
+### 1.4.0
 
 - **Headless agent API and failure log.** `jdlite agent` runs the queue and
   LinkGrabber without a window over an owner-only local Unix socket. A rotating
@@ -504,7 +517,7 @@ the whole set is removed, not just its first volume.
 Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
 
 ```bash
-./install.sh              # install the current release, 1.4.0
+./install.sh              # install the current release, 1.5.0
 ./install.sh --version    # print the version that would be installed
 ./install.sh --uninstall  # remove the launcher, menu entry and app files
 ```
@@ -889,7 +902,7 @@ PYTHONPATH=. python3 -m unittest tests.test_agent_log tests.test_agent_api -q  #
 TMP=$(mktemp -d)
 XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" \
 XDG_DATA_HOME="$TMP/data" PYTHONPATH=. \
-    python3 -m unittest discover -s tests -t tests                 # 604 tests
+    python3 -m unittest discover -s tests -t tests                 # 620 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 PYTHONPATH=. python3 tests/ui_desktop.py tray                 # real tray host
 JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \

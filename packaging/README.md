@@ -1,6 +1,6 @@
 # Packaging recipes
 
-These recipes rebuild the JDLite 1.4.0 packages from the current working tree.
+These recipes rebuild the JDLite 1.5.0 packages from the current working tree.
 The source archive includes tracked files, untracked non-ignored files and
 uncommitted changes. The recipe files themselves are applied from the working
 tree, not from the source archive. The recipe files excluded from the archive
@@ -26,8 +26,8 @@ Pass an output directory as the first argument to write elsewhere:
 The script writes the packages and `SHA256SUMS` to `dist/` by default. It
 checks that the native recipes match `common.sh`, creates a deterministic
 source archive, verifies its pinned SHA-256 sum, and sets
-`SOURCE_DATE_EPOCH=1797667601`. It uses the fixed work directory
-`/tmp/jdlite-package-build-1.4.0` with a lock, which keeps makepkg's embedded
+`SOURCE_DATE_EPOCH=1797758187`. It uses the fixed work directory
+`/tmp/jdlite-package-build-1.5.0` with a lock, which keeps makepkg's embedded
 build path stable and stops concurrent builds.
 
 If application source files change, update `SOURCE_SHA256` in `common.sh` and
@@ -55,7 +55,7 @@ To run one native recipe by hand, repeat the source archive steps from
 script builds before it removes its work directory. Copy the archive and the
 recipe into a work directory, export `SOURCE_DATE_EPOCH` and `PACKAGER`, and
 run the recipe. The recipe files assume the archive unpacks to
-`jdlite-1.4.0/`.
+`jdlite-1.5.0/`.
 
 ## Reproducibility
 

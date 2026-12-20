@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build JDLite 1.4.0 packages for Artix, Debian and Red Hat.
+# Build JDLite 1.5.0 packages for Artix, Debian and Red Hat.
 # The source archive comes from the current working tree. Output goes to dist/
 # by default; pass another output directory as the first argument.
 set -euo pipefail
@@ -27,13 +27,15 @@ for tool in git gzip sha256sum tar bsdtar make makepkg dpkg-buildpackage \
   command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
 
-# Keep version, epoch and source checksum in sync with the native recipes.
+# Keep version, epoch and source checksum in sync with the app and native recipes.
 check_line() {
   grep -Eq -- "$2" "$1" || {
     echo "Recipe metadata mismatch in $1: expected $2" >&2
     exit 1
   }
 }
+check_line "$repo/jdlite/config.py" "^APP_VERSION = \"$version\"$"
+check_line "$here/org.jdlite.JDLite.desktop" "^X-JDLite-Version=$version$"
 check_line "$here/artix/PKGBUILD" "^pkgver=$version$"
 check_line "$here/artix/PKGBUILD" "sha256sums=\('$SOURCE_SHA256'\)$"
 check_line "$here/debian/changelog" "^jdlite \($version\) "
