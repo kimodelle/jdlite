@@ -58,7 +58,7 @@ from ..store import read_json, write_json
 from ..theme import apply_theme
 from .captcha_panel import CaptchaPanel
 from .crawler_rules_dialog import CrawlerRulesDialog
-from .downloadview import DownloadTree
+from .downloadview import COLUMN_LAYOUT_VERSION, DownloadTree
 from .grabbview import CONTAINER_FILE_FILTER, LinkGrabberPanel
 from .filters_dialog import FiltersDialog
 from .quality_dialog import QualityDialog
@@ -1565,8 +1565,10 @@ class MainWindow(QMainWindow):
                 self.restoreGeometry(QByteArray.fromBase64(data["geometry"].encode()))
             if data.get("window_state"):
                 self.restoreState(QByteArray.fromBase64(data["window_state"].encode()))
-            if data.get("header"):
-                self.tree.header().restoreState(QByteArray.fromBase64(data["header"].encode()))
+            if (data.get("header")
+                    and data.get("column_layout_version") == COLUMN_LAYOUT_VERSION):
+                self.tree.header().restoreState(
+                    QByteArray.fromBase64(data["header"].encode()))
             if isinstance(data.get("tab"), int):
                 self.tabs.setCurrentIndex(max(0, min(1, data["tab"])))
             if isinstance(data.get("log_visible"), bool):
@@ -1581,6 +1583,7 @@ class MainWindow(QMainWindow):
         data = {
             "geometry": bytes(self.saveGeometry().toBase64()).decode(),
             "window_state": bytes(self.saveState().toBase64()).decode(),
+            "column_layout_version": COLUMN_LAYOUT_VERSION,
             "header": bytes(self.tree.header().saveState().toBase64()).decode(),
             "tab": self.tabs.currentIndex(),
             # isVisible() is false while the window is hidden (tray quit).

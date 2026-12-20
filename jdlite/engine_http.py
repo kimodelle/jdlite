@@ -829,7 +829,7 @@ class HttpJob(JobBase):
             self._last_meta = now
             self._save_meta()
         self._emit("progress", downloaded=done, size=size or self._size,
-                   speed=self._speed, connections=self.connections)
+                   speed=self._speed)
 
     def _set_connections(self, count: int) -> None:
         """Publish the number of live worker connections."""

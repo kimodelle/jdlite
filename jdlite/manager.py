@@ -46,6 +46,15 @@ _MANUAL_STOP_META = "manual_stop"
 _ORPHAN_TEMP_FRAGMENT = re.compile(r"\.part-Frag\d+$")
 
 
+class _JobTagged(tuple):
+    """Tuple value carrying the job token that produced it."""
+
+    def __new__(cls, fields: tuple, job_token: int):
+        value = super().__new__(cls, fields)
+        value.job_token = job_token
+        return value
+
+
 def _is_orphan_temp_name(name: str) -> bool:
     """True for a known unfinished temp artifact name (never a final payload)."""
     return name.endswith(DIRECT_PARTIAL_SUFFIXES) or bool(
@@ -393,9 +402,16 @@ class DownloadManager(QObject):
         self._events: queue.Queue = queue.Queue()
         self._results: dict[str, tuple[str, int, dict]] = {}
         self._settled: set[str] = set()
+        #: Job identity tags events and results so a restarted link ignores
+        #: anything still arriving from the old job attempt.
+        self._job_seq = 0
+        self._job_tokens: dict[str, int] = {}
+        self._event_tokens: dict[str, int] = {}
         #: Links the user stopped by hand. They stay Queued without an error,
         #: but the scheduler must not start them again until a deliberate Start.
         self._stopped: set[str] = set()
+        #: Links told to Start while a stopped finalising job was still active.
+        self._restart_after_job: set[str] = set()
         self._running = True
         self._taken_paths: set[str] = set()
         #: Completed payload paths that must never be cleaned as temp files,
@@ -800,6 +816,7 @@ class DownloadManager(QObject):
         if token:
             self._link_captcha_tokens[uid] = token
         self._challenges.pop(uid, None)
+        self._invalidate_job_events(uid)
         self._release_stopped(link)
         link.meta.pop("challenge", None)
         link.error = ""
@@ -845,6 +862,7 @@ class DownloadManager(QObject):
             return "That password is too long."
         self._link_passwords[uid] = value
         self._challenges.pop(uid, None)
+        self._invalidate_job_events(uid)
         self._release_stopped(link)
         link.meta.pop("challenge", None)
         link.error = ""
@@ -1421,6 +1439,7 @@ class DownloadManager(QObject):
             found = self._index.get(uid)
             if found and found[1].state in self.NON_PAUSABLE_STATES:
                 continue
+            self._restart_after_job.discard(uid)
             if self._is_finalising(job):
                 # Record the intent; the engine ignores it once bytes are
                 # complete, but an incomplete final check can still stop.
@@ -1478,6 +1497,28 @@ class DownloadManager(QObject):
         """True while valid bytes are being published but no result exists yet."""
         return bool(getattr(job, "finalising", False)) and getattr(job, "completed", None) is None
 
+    def _next_job_token(self) -> int:
+        self._job_seq += 1
+        return self._job_seq
+
+    def _invalidate_job_events(self, uid: str) -> None:
+        """Drop pending events and results from a superseded job attempt."""
+        self._event_tokens.pop(uid, None)
+        pending = self._results.get(uid)
+        if getattr(pending, "job_token", None) is not None:
+            self._results.pop(uid, None)
+
+    def _restart_finalising_link(self, uid: str) -> None:
+        """Queue a fresh attempt after a stopped finalising job did not finish."""
+        found = self._index.get(uid)
+        if not found:
+            return
+        _package, link = found
+        link.error = ""
+        link.meta.pop("next_try", None)
+        link.meta.pop("attempts", None)
+        self._set_state(uid, State.QUEUED)
+
     def _release_stopped(self, link: Link) -> None:
         """Release a manual Stop so Start, completion or removal can proceed."""
         self._stopped.discard(link.uid)
@@ -1494,6 +1535,7 @@ class DownloadManager(QObject):
         The flag is saved in meta so a restart keeps the link stopped.
         """
         self._stopped.add(link.uid)
+        self._restart_after_job.discard(link.uid)
         link.meta[_MANUAL_STOP_META] = True
         link.error = ""
         link.meta.pop("next_try", None)
@@ -1540,6 +1582,7 @@ class DownloadManager(QObject):
             found = self._index.get(uid)
             if found and found[1].state in self.NON_PAUSABLE_STATES:
                 continue
+            self._restart_after_job.discard(uid)
             job = self._jobs.get(uid)
             if job:
                 if self._is_finalising(job):
@@ -1578,12 +1621,26 @@ class DownloadManager(QObject):
         """Queue a link for a deliberate start, remembering verification intent."""
         # An explicit Start releases a manual Stop on this link, including
         # Start All on a Queued link held by an earlier Stop.
+        was_stopped = link.uid in self._stopped
         self._release_stopped(link)
         states = (State.PAUSED, State.FAILED, State.OFFLINE, State.UNVERIFIED)
         if allow_queued:
             states += (State.QUEUED,)
         if link.state not in states:
+            if was_stopped and link.state == State.QUEUED:
+                # The released link will be scheduled again; ignore events
+                # from the old job that is still winding down.
+                self._invalidate_job_events(link.uid)
+            elif (was_stopped and link.state == State.ACTIVE
+                    and link.uid in self._jobs):
+                # Stop left a finalising job Active. Remember Start so a
+                # failed final check still restarts the link, while a done
+                # event can finish it normally.
+                self._restart_after_job.add(link.uid)
+                self._dirty = True
             return False
+        # A new explicit start supersedes any old job events for this link.
+        self._invalidate_job_events(link.uid)
         if link.state == State.UNVERIFIED:
             # Persisted until the job finishes so pause/retry keep verifying.
             link.meta["verify"] = True
@@ -1658,6 +1715,9 @@ class DownloadManager(QObject):
                 if thread is not None:
                     thread.join(timeout=2.0)
                 self._threads.pop(uid, None)
+            self._job_tokens.pop(uid, None)
+            self._event_tokens.pop(uid, None)
+            self._restart_after_job.discard(uid)
             self._settled.discard(uid)
             self._release_stopped(link)
             self._results.pop(uid, None)
@@ -2000,11 +2060,28 @@ class DownloadManager(QObject):
     def _handle_event(self, event: tuple) -> None:
         kind = event[0]
         uid = event[1]
-        found = self._index.get(uid)
+        token = getattr(event, "job_token", None)
         if kind == "thread_end":
+            if token is not None and self._job_tokens.get(uid) != token:
+                return
             self._jobs.pop(uid, None)
             self._threads.pop(uid, None)
+            self._job_tokens.pop(uid, None)
+            if token is None or self._event_tokens.get(uid) == token:
+                self._event_tokens.pop(uid, None)
+            if uid in self._restart_after_job:
+                self._restart_after_job.discard(uid)
+                found = self._index.get(uid)
+                if found and found[1].state == State.ACTIVE:
+                    self._restart_finalising_link(uid)
             return
+        if token is not None and token != self._event_tokens.get(uid):
+            if kind == "done":
+                pending = self._results.get(uid)
+                if getattr(pending, "job_token", None) == token:
+                    self._results.pop(uid, None)
+            return
+        found = self._index.get(uid)
         if not found:
             return
         package, link = found
@@ -2032,6 +2109,30 @@ class DownloadManager(QObject):
                 self._set_state(uid, State.QUEUED)
             return
 
+        if uid in self._restart_after_job and kind in (
+                "stopped", "cancelled", "failed", "failed_password",
+                "challenge", "password"):
+            # Start was pressed while a stopped finalising job was still
+            # active. If it fails or stops instead of finishing, ignore the
+            # old outcome and queue a clean new attempt.
+            self._restart_after_job.discard(uid)
+            self._restart_finalising_link(uid)
+            return
+
+        # A queued link has no running attempt whose terminal event should
+        # apply.  Untagged job events are legacy/manual input: accept them
+        # only while a stopped link keeps its progress bytes, or when no
+        # token-tagged attempt owns the link.
+        if kind in ("failed", "failed_password", "challenge", "password"):
+            if link.state == State.QUEUED:
+                return
+        if token is None:
+            if uid in self._event_tokens:
+                if not (uid in self._stopped and kind == "progress"):
+                    return
+            elif link.state == State.QUEUED and uid not in self._stopped:
+                return
+
         if kind == "progress":
             if link.state not in (State.ACTIVE, State.QUEUED):
                 return
@@ -2046,8 +2147,6 @@ class DownloadManager(QObject):
                 self.linkUpdated.emit(uid)
                 return
             link.speed = float(payload.get("speed") or 0.0)
-            if "connections" in payload:
-                link.connections = int(payload.get("connections") or 0)
             if link.state != State.ACTIVE:
                 link.state = State.ACTIVE
             self.linkUpdated.emit(uid)
@@ -2072,6 +2171,7 @@ class DownloadManager(QObject):
             self.logMessage.emit(str(payload.get("level") or "info"),
                                  str(payload.get("message") or ""))
         elif kind == "done":
+            self._restart_after_job.discard(uid)
             self._results.pop(uid, None)
             if (uid in self._settled
                     or link.state in (State.FINISHED, State.EXTRACTING,
@@ -2212,16 +2312,25 @@ class DownloadManager(QObject):
         for uid, job in list(self._jobs.items()):
             if uid in self._settled:
                 continue
+            job_token = self._job_tokens.get(uid)
+            if (job_token is not None
+                    and job_token != self._event_tokens.get(uid)):
+                continue
             found = self._index.get(uid)
             if found and found[1].state in (State.FINISHED, State.EXTRACTING,
                                             State.CHALLENGE):
                 continue
             result = getattr(job, "completed", None)
             if result is not None and uid not in self._results:
-                self._results[uid] = (result.path, result.size, result.meta)
-        for uid, (path, size, meta) in list(self._results.items()):
+                payload = (result.path, result.size, result.meta)
+                self._results[uid] = (_JobTagged(payload, job_token)
+                                      if job_token is not None else payload)
+        for uid, entry in list(self._results.items()):
             self._results.pop(uid, None)
             if uid in self._settled:
+                continue
+            token = getattr(entry, "job_token", None)
+            if token is not None and token != self._event_tokens.get(uid):
                 continue
             found = self._index.get(uid)
             if not found:
@@ -2229,6 +2338,7 @@ class DownloadManager(QObject):
             package, link = found
             if link.state in (State.FINISHED, State.EXTRACTING, State.CHALLENGE):
                 continue
+            path, size, meta = entry
             self._settled.add(uid)
             self._on_done(package, link, path, size, meta)
 
@@ -2357,7 +2467,8 @@ class DownloadManager(QObject):
             container=str(quality.get("container") or ""),
             hoster=hoster_key,
         )
-        emit = self._make_emitter(link.uid)
+        token = self._next_job_token()
+        emit = self._make_emitter(link.uid, token)
         job: JobBase
         if link.engine == "ytdlp":
             job = YtdlpJob(link.url, options, emit=emit, expected_size=link.size,
@@ -2385,8 +2496,11 @@ class DownloadManager(QObject):
         link.error = ""
         link.speed = 0.0
         link.connections = 0
+        self._job_tokens[link.uid] = token
+        self._event_tokens[link.uid] = token
         self._jobs[link.uid] = job
-        thread = threading.Thread(target=self._run_job, args=(link, job),
+        thread = threading.Thread(target=self._run_job,
+                                  args=(link, job, token),
                                   name=f"job-{link.uid}", daemon=True)
         self._threads[link.uid] = thread
         thread.start()
@@ -2395,44 +2509,49 @@ class DownloadManager(QObject):
         log.info("started %s (%s)", link.name, link.host)
         self.logMessage.emit("info", f"Downloading {link.name} ({link.host})")
 
-    def _make_emitter(self, uid: str):
+    def _make_emitter(self, uid: str, token: int):
         def emit(kind: str, **payload) -> None:
-            self._events.put((kind, uid, payload))
+            self._events.put(_JobTagged((kind, uid, payload), token))
         return emit
 
-    def _run_job(self, link: Link, job: JobBase) -> None:
+    def _run_job(self, link: Link, job: JobBase, token: int) -> None:
+        def post(*fields) -> None:
+            self._events.put(_JobTagged(fields, token))
+
         try:
             result: Result = job.run()
         except JobStopped as exc:
-            self._events.put(("stopped", link.uid, exc.paused))
+            post("stopped", link.uid, exc.paused)
         except JobCancelled:
-            self._events.put(("cancelled", link.uid))
+            post("cancelled", link.uid)
         except JobChallenge as exc:
             # Not a retryable failure: park it for the browser hand-off.
-            self._events.put(("challenge", link.uid, exc.reason, exc.provider,
-                              exc.status, exc.url))
+            post("challenge", link.uid, exc.reason, exc.provider,
+                 exc.status, exc.url)
         except JobPassword as exc:
             # Same: ask for the file password in the hand-off queue.
-            self._events.put(("password", link.uid, exc.reason, exc.url))
+            post("password", link.uid, exc.reason, exc.url)
         except JobPasswordRejected as exc:
             # A rejected password is final; the manager clears it and retries
             # only after the user starts the link again.
-            self._events.put(("failed_password", link.uid, str(exc)))
+            post("failed_password", link.uid, str(exc))
         except JobError as exc:
-            self._events.put(("failed", link.uid, str(exc)))
+            post("failed", link.uid, str(exc))
         except Exception as exc:  # pragma: no cover - defensive
             log.exception("job crashed for %s", link.url)
-            self._events.put(("failed", link.uid, f"unexpected error: {exc}"))
+            post("failed", link.uid, f"unexpected error: {exc}")
         else:
             # Record it before the event: a pause in this window must settle
             # as Finished instead of pausing a download that already has output.
-            self._results[link.uid] = (result.path, result.size, result.meta)
-            self._events.put(("done", link.uid, result.path, result.size, result.meta))
+            self._results[link.uid] = _JobTagged(
+                (result.path, result.size, result.meta), token)
+            post("done", link.uid, result.path, result.size, result.meta)
         finally:
-            self._events.put(("thread_end", link.uid))
+            post("thread_end", link.uid)
 
     def _on_done(self, package: Package, link: Link, path: str, size: int,
                  meta: dict) -> None:
+        self._restart_after_job.discard(link.uid)
         self._release_stopped(link)
         link.meta.pop("verify", None)
         link.state = State.FINISHED
@@ -2893,6 +3012,7 @@ class DownloadManager(QObject):
     # ------------------------------------------------------------------ shutdown
     def shutdown(self) -> None:
         self._closing = True
+        self._restart_after_job.clear()
         self._timer.stop()
         for job in list(self._jobs.values()):
             job.request_stop(pause=True)

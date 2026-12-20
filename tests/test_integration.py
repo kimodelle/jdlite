@@ -1804,11 +1804,83 @@ with open(output, "wb") as handle:
         progress = [p for kind, p in events if kind == "progress"]
         self.assertTrue(progress, "no progress events")
         self.assertEqual(progress[-1]["downloaded"], len(b"fake-media" * 1024))
-        self.assertTrue(all(p.get("connections") == 1 for p in progress))
-        cleared = [p.get("connections") for kind, p in events
-                   if kind == "connections"]
-        self.assertEqual(cleared, [0],
-                         "yt-dlp must clear the connection count after transfer")
+        self.assertTrue(all("connections" not in p for p in progress),
+                        "progress must not carry the connection count")
+        connections = [p.get("connections") for kind, p in events
+                       if kind == "connections"]
+        self.assertEqual(connections, [1, 0],
+                         "yt-dlp must report one connection and clear it after")
+
+    def test_remux_clears_connection_count_before_exit(self):
+        release = self.tmp / "release-remux"
+        finished = self.tmp / "finished-remux"
+        script = f'''#!/usr/bin/env python3
+import os, sys, time
+args = sys.argv[1:]
+output = args[args.index("-o") + 1].replace("%(ext)s", "mp4")
+data = b"remuxed-media" * 64
+print("@@JDLITE@@1024|%d|1024.0|1" % len(data), flush=True)
+print("[VideoRemuxer] Remuxing video from webm to mp4", flush=True)
+deadline = time.time() + 2
+while not os.path.exists({str(release)!r}) and time.time() < deadline:
+    time.sleep(0.01)
+open({str(finished)!r}, "wb").write(b"done")
+with open(output, "wb") as handle:
+    handle.write(data)
+'''
+        fake = make_executable(self.tmp / "yt-dlp", script)
+        events: list[tuple[str, dict]] = []
+        zero_before_exit: list[bool] = []
+
+        def emit(kind, **payload):
+            events.append((kind, payload))
+            if kind == "connections" and payload.get("connections") == 0:
+                zero_before_exit.append(not finished.exists())
+                release.write_text("go", encoding="utf-8")
+
+        dest = self.tmp / "Remux.mp4"
+        job = YtdlpJob("https://example.com/v/remux",
+                       self._options(fake, dest), emit=emit,
+                       media={"ext": "mp4"})
+        result = job.run()
+        self.assertEqual(Path(result.path), dest)
+        self.assertEqual(dest.read_bytes(), b"remuxed-media" * 64)
+        progress = [payload for kind, payload in events if kind == "progress"]
+        self.assertTrue(progress)
+        self.assertTrue(all("connections" not in payload for payload in progress))
+        counts = [payload.get("connections") for kind, payload in events
+                  if kind == "connections"]
+        self.assertEqual(counts, [1, 0])
+        self.assertEqual(zero_before_exit, [True],
+                         "remux must clear the count before yt-dlp exits")
+
+    def test_classic_progress_emits_explicit_connection_count(self):
+        dest = self.tmp / "Classic.mp4"
+        script = f'''#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+output = args[args.index("-o") + 1].replace("%(ext)s", "mp4")
+print("[download]  50.0% of 2.00KiB at 1.00KiB/s ETA 00:01", flush=True)
+with open(output, "wb") as handle:
+    handle.write({b"classic-media"!r})
+'''
+        fake = make_executable(self.tmp / "yt-dlp", script)
+        events: list[tuple[str, dict]] = []
+        job = YtdlpJob("https://example.com/v/classic",
+                       self._options(fake, dest),
+                       emit=lambda kind, **p: events.append((kind, p)),
+                       media={"ext": "mp4"})
+        result = job.run()
+        self.assertEqual(Path(result.path), dest)
+        progress = [payload for kind, payload in events if kind == "progress"]
+        self.assertEqual(len(progress), 1)
+        self.assertEqual(progress[0]["downloaded"], 1024)
+        self.assertEqual(progress[0]["size"], 2048)
+        self.assertEqual(progress[0]["speed"], 1024.0)
+        self.assertTrue(all("connections" not in payload for payload in progress))
+        counts = [payload.get("connections") for kind, payload in events
+                  if kind == "connections"]
+        self.assertEqual(counts, [1, 0])
 
     def test_existing_destination_is_not_reused(self):
         fake = make_executable(self.tmp / "yt-dlp", FAKE_YTDLP)

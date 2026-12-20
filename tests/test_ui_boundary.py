@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import tempfile
 import time
@@ -26,23 +27,29 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent  # noqa: E402
 from PyQt6.QtGui import QContextMenuEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QMenu  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMenu, QTreeWidget  # noqa: E402
 
 from jdlite.accounts import AccountStore  # noqa: E402
 from jdlite.archive import rar_tool_installed  # noqa: E402
-from jdlite.config import Settings  # noqa: E402
+from jdlite.config import Settings, UI_FILE  # noqa: E402
 from jdlite.grabber import LinkGrabber  # noqa: E402
 from jdlite.manager import DownloadManager  # noqa: E402
 from jdlite.models import State  # noqa: E402
 from jdlite.scheduler import Scheduler, ScheduleStore  # noqa: E402
 from jdlite.stats import StatsTracker  # noqa: E402
+from jdlite.store import write_json  # noqa: E402
 from jdlite.theme import apply_theme  # noqa: E402
 from jdlite.ui.downloadview import (  # noqa: E402
     COL_COMMENT,
     COL_CONNECTIONS,
+    COL_ETA,
     COL_FILE,
+    COL_HOST,
     COL_PROGRESS,
     COL_STATUS,
+    COLUMN_LAYOUT_VERSION,
+    COLUMN_WIDTHS,
+    HEADERS,
     PROGRESS_ROLE,
     SORT_ROLE,
 )
@@ -604,6 +611,76 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                                   "running": True})
                 self.assertIn("1 connection", window.status_main.text())
                 self.assertNotIn("1 connections", window.status_main.text())
+
+    def test_old_saved_column_layout_keeps_connections_visible(self):
+        """A pre-Connections 9-column header must not map onto the new columns."""
+        with (tempfile.TemporaryDirectory() as config_tmp,
+              tempfile.TemporaryDirectory() as tmp):
+            config = Path(config_tmp) / "config"
+            config.mkdir(parents=True, exist_ok=True)
+
+            # Build a real saved header from the old 9-column Downloads tree,
+            # with ETA (old index 5) hidden.  Restoring it by index would hide
+            # the new Connections column that now occupies index 5.
+            old_tree = QTreeWidget()
+            old_tree.setColumnCount(9)
+            old_tree.setHeaderLabels([
+                "File", "Host", "Size", "Progress", "Speed",
+                "ETA", "Status", "Added", "Comment",
+            ])
+            old_header = old_tree.header()
+            old_header.setSectionsMovable(True)
+            old_header.setStretchLastSection(True)
+            old_header.resizeSection(5, 68)
+            old_header.setSectionHidden(5, True)
+            old_state = bytes(old_header.saveState().toBase64()).decode()
+            old_tree.deleteLater()
+            self.app.processEvents()
+            write_json(config / UI_FILE, {
+                "header": old_state,
+                "tab": 1,
+                "log_visible": False,
+                "filter": "keep me",
+            })
+
+            with self._window(tmp, config, archive=False) as (window, _manager):
+                # Only the header layout is version-gated; unrelated window
+                # state from the old file must still restore.
+                self.assertEqual(window.tabs.currentIndex(), 1)
+                self.assertEqual(window.filter.text(), "keep me")
+                self.assertFalse(window.actions["log"].isChecked())
+                self.assertTrue(window.log_dock.isHidden())
+                window.tabs.setCurrentIndex(0)
+                self.app.processEvents()
+
+                header = window.tree.header()
+                self.assertEqual(window.tree.columnCount(), len(HEADERS))
+                self.assertFalse(header.isSectionHidden(COL_CONNECTIONS),
+                                 "the old hidden ETA position hid Connections")
+                self.assertGreater(header.sectionSize(COL_CONNECTIONS), 0)
+                self.assertEqual(header.sectionSize(COL_CONNECTIONS),
+                                 COLUMN_WIDTHS[COL_CONNECTIONS])
+                self.assertFalse(header.isSectionHidden(COL_ETA),
+                                 "the old layout must reset when its version differs")
+                self.assertEqual(header.sectionSize(COL_ETA),
+                                 COLUMN_WIDTHS[COL_ETA])
+
+                # A current-version layout saves its version and still restores
+                # its own hidden columns and widths.
+                header.setSectionHidden(COL_HOST, True)
+                header.resizeSection(COL_FILE, 412)
+                window._save_ui()
+                saved = json.loads((config / UI_FILE).read_text(encoding="utf-8"))
+                self.assertEqual(saved.get("column_layout_version"),
+                                 COLUMN_LAYOUT_VERSION)
+                self.assertTrue(saved.get("header"))
+
+            with self._window(tmp, config, archive=False) as (window, _manager):
+                header = window.tree.header()
+                self.assertTrue(header.isSectionHidden(COL_HOST),
+                                "the current-version column layout was not restored")
+                self.assertEqual(header.sectionSize(COL_FILE), 412)
+                self.assertFalse(header.isSectionHidden(COL_CONNECTIONS))
 
     def test_settings_offers_opt_in_ytdlp_page_probe(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -33,6 +33,10 @@ COL_COMMENT = 9
 
 HEADERS = ["File", "Host", "Size", "Progress", "Speed", "Connections", "ETA",
            "Status", "Added", "Comment"]
+#: Version 1 was the implicit old 9-column layout without Connections.  Bump
+#: when columns are added, removed, reordered or hidden by default.  An older
+#: saved header state maps columns by index, so it must not be restored.
+COLUMN_LAYOUT_VERSION = 2
 COLUMN_WIDTHS = {
     COL_FILE: 330, COL_HOST: 100, COL_SIZE: 85, COL_PROGRESS: 140,
     COL_SPEED: 88, COL_CONNECTIONS: 96, COL_ETA: 68, COL_STATUS: 125,
@@ -617,5 +621,6 @@ class DownloadTree(QTreeWidget):
 
 __all__ = ["COL_ADDED", "COL_COMMENT", "COL_CONNECTIONS", "COL_ETA", "COL_FILE",
            "COL_HOST", "COL_PROGRESS", "COL_SIZE", "COL_SPEED", "COL_STATUS",
-           "COLUMN_WIDTHS", "DownloadTree", "HEADERS", "ProgressDelegate", "SORT_ROLE",
-           "SortItem", "link_status", "link_status_style"]
+           "COLUMN_LAYOUT_VERSION", "COLUMN_WIDTHS", "DownloadTree", "HEADERS",
+           "ProgressDelegate", "SORT_ROLE", "SortItem", "link_status",
+           "link_status_style"]

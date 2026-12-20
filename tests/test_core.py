@@ -258,6 +258,8 @@ class HttpJobTest(unittest.TestCase):
             self.assertEqual(counts[0], 2)
             self.assertEqual(counts[-1], 0)
             self.assertEqual(counts, sorted(counts, reverse=True), counts)
+            self.assertTrue(all("connections" not in payload
+                                for kind, payload in job.events if kind == "progress"))
             self.assertEqual(job.connections, 0)
 
     def test_single_stream_reports_one_connection(self):
@@ -268,6 +270,8 @@ class HttpJobTest(unittest.TestCase):
             counts = [int(payload.get("connections") or 0)
                       for kind, payload in job.events if kind == "connections"]
             self.assertEqual(counts, [1, 0])
+            self.assertTrue(all("connections" not in payload
+                                for kind, payload in job.events if kind == "progress"))
             self.assertEqual(job.connections, 0)
 
     def test_empty_file_download(self):
@@ -1978,6 +1982,59 @@ with open(output, "wb") as handle:
             finally:
                 manager.shutdown()
 
+    def test_progress_events_do_not_overwrite_connection_count(self):
+        from unittest import mock
+
+        from jdlite.accounts import AccountStore
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(DownloadManager, "_store_path",
+                                  return_value=Path(tmp) / "downloads.json"):
+            manager = DownloadManager(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                StatsTracker())
+            try:
+                package = manager.add_package("Connections")
+                link = manager.add_link(
+                    package, url="https://example.test/count.bin",
+                    name="count.bin", size=4096, skip_duplicates=False)
+                link.state = State.ACTIVE
+                manager._events.put(("connections", link.uid,
+                                     {"connections": 2}))
+                manager.tick()
+                self.assertEqual(link.connections, 2)
+
+                # An older progress event can still carry a stale count.
+                manager._events.put(("progress", link.uid, {
+                    "downloaded": 1024, "size": 4096, "speed": 512.0,
+                    "connections": 4,
+                }))
+                manager.tick()
+                self.assertEqual(link.connections, 2,
+                                 "progress must not overwrite the explicit count")
+                self.assertEqual(link.downloaded, 1024)
+                self.assertEqual(link.speed, 512.0)
+
+                manager._events.put(("connections", link.uid,
+                                     {"connections": 1}))
+                manager._events.put(("progress", link.uid, {
+                    "downloaded": 2048, "size": 4096, "speed": 256.0,
+                    "connections": 3,
+                }))
+                manager.tick()
+                self.assertEqual(link.connections, 1)
+                self.assertEqual(link.downloaded, 2048)
+
+                manager._events.put(("connections", link.uid,
+                                     {"connections": 0}))
+                manager.tick()
+                self.assertEqual(link.connections, 0)
+            finally:
+                manager.shutdown()
+
     def test_stop_links_holds_without_retrying_or_setting_an_error(self):
         from unittest import mock
 
@@ -2085,6 +2142,209 @@ with open(output, "wb") as handle:
                 self.assertEqual(len(started), 2)
                 self.assertEqual(restored.state, State.ACTIVE)
             finally:
+                manager.shutdown()
+
+    def test_restart_ignores_late_events_from_the_stopped_job(self):
+        from unittest import mock
+
+        import jdlite.manager as manager_module
+        from jdlite.accounts import AccountStore
+        from jdlite.engines import JobChallenge, JobPassword, Result
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        late_errors = {
+            "failure": JobError("old job failed after Stop and Start"),
+            "challenge": JobChallenge(
+                "old job needs a captcha", "Cloudflare", 403,
+                "https://example.test/captcha"),
+            "password": JobPassword(
+                "old job needs a password",
+                "https://example.test/password"),
+        }
+        for label, late_error in late_errors.items():
+            with self.subTest(late_event=label), \
+                    tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(DownloadManager, "_store_path",
+                                      return_value=Path(tmp) / "downloads.json"):
+                created = []
+                old_started = threading.Event()
+                release_old = threading.Event()
+                new_started = threading.Event()
+
+                class FakeJob:
+                    def __init__(self, url, options, **kwargs):
+                        self.emit = kwargs.get("emit")
+                        self.dest = options.dest
+                        self.stop = threading.Event()
+                        self.cancelled = threading.Event()
+                        self.completed = None
+                        self.finalising = False
+                        self.first = not created
+                        created.append(self)
+
+                    def request_stop(self, pause=False):
+                        self.stop.set()
+
+                    def request_cancel(self):
+                        self.cancelled.set()
+                        self.stop.set()
+
+                    def run(self):
+                        if self.first:
+                            self.emit("progress", downloaded=2048, size=4096)
+                            old_started.set()
+                            release_old.wait(5)
+                            raise late_error
+                        new_started.set()
+                        payload = b"restarted payload"
+                        Path(self.dest).write_bytes(payload)
+                        self.emit("progress", downloaded=len(payload),
+                                  size=len(payload))
+                        return Result(str(self.dest), len(payload), {})
+
+                manager = DownloadManager(
+                    Settings(download_dir=tmp),
+                    AccountStore(Path(tmp) / "accounts.json"),
+                    StatsTracker())
+                try:
+                    with mock.patch.object(manager_module, "HttpJob", FakeJob):
+                        package = manager.add_package("Restart")
+                        link = manager.add_link(
+                            package, url="https://example.test/restart.bin",
+                            name="restart.bin", size=4096,
+                            skip_duplicates=False)
+                        manager.start_all()
+                        manager.tick()
+                        deadline = time.time() + 5
+                        while time.time() < deadline and not old_started.is_set():
+                            manager.tick()
+                            time.sleep(0.01)
+                        self.assertTrue(old_started.is_set(),
+                                        "the first job did not start")
+                        old_thread = manager._threads.get(link.uid)
+                        self.assertIsNotNone(old_thread)
+
+                        manager.stop_links([link.uid])
+                        self.assertEqual(link.state, State.QUEUED)
+                        self.assertEqual(link.error, "")
+
+                        # Start while the stopped job is still blocked. Its
+                        # late failure, challenge or password must not touch
+                        # the restarted link or delay the new job.
+                        manager.start_links([link.uid])
+                        release_old.set()
+                        old_thread.join(timeout=5)
+                        self.assertFalse(old_thread.is_alive())
+
+                        deadline = time.time() + 3
+                        while time.time() < deadline and link.state != State.FINISHED:
+                            manager.tick()
+                            time.sleep(0.01)
+
+                        self.assertEqual(link.state, State.FINISHED, link.error)
+                        self.assertEqual(link.error, "")
+                        self.assertEqual(len(created), 2,
+                                         "the restarted link did not start a new job")
+                        self.assertTrue(new_started.is_set())
+                        self.assertEqual(manager.captcha_queue(), [])
+                        self.assertNotIn("challenge", link.meta)
+                        self.assertNotIn("attempts", link.meta)
+                        self.assertNotIn("next_try", link.meta)
+                        self.assertEqual(Path(link.path).read_bytes(),
+                                         b"restarted payload")
+                finally:
+                    release_old.set()
+                    manager.shutdown()
+
+    def test_start_during_finalising_stop_ignores_late_failure(self):
+        from unittest import mock
+
+        import jdlite.manager as manager_module
+        from jdlite.accounts import AccountStore
+        from jdlite.engines import Result
+        from jdlite.manager import DownloadManager
+        from jdlite.stats import StatsTracker
+
+        created = []
+        old_started = threading.Event()
+        release_old = threading.Event()
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.emit = kwargs.get("emit")
+                self.dest = options.dest
+                self.stop = threading.Event()
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.first = not created
+                self.finalising = self.first
+                created.append(self)
+
+            def request_stop(self, pause=False):
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                if self.first:
+                    old_started.set()
+                    release_old.wait(5)
+                    raise JobError("HTTP 404 old finalising failure")
+                payload = b"finalising restart"
+                Path(self.dest).write_bytes(payload)
+                return Result(str(self.dest), len(payload), {})
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(DownloadManager, "_store_path",
+                                  return_value=Path(tmp) / "downloads.json"):
+            manager = DownloadManager(
+                Settings(download_dir=tmp),
+                AccountStore(Path(tmp) / "accounts.json"),
+                StatsTracker())
+            try:
+                with mock.patch.object(manager_module, "HttpJob", FakeJob):
+                    package = manager.add_package("FinalisingRestart")
+                    link = manager.add_link(
+                        package, url="https://example.test/finalising.bin",
+                        name="finalising.bin", size=4096,
+                        skip_duplicates=False)
+                    manager.start_all()
+                    manager.tick()
+                    deadline = time.time() + 5
+                    while time.time() < deadline and not old_started.is_set():
+                        manager.tick()
+                        time.sleep(0.01)
+                    self.assertTrue(old_started.is_set(),
+                                    "the finalising job did not start")
+                    old_thread = manager._threads.get(link.uid)
+                    self.assertIsNotNone(old_thread)
+
+                    manager.stop_links([link.uid])
+                    self.assertEqual(link.state, State.ACTIVE,
+                                     "a finalising link stays Active on Stop")
+                    manager.start_links([link.uid])
+                    release_old.set()
+                    old_thread.join(timeout=5)
+                    self.assertFalse(old_thread.is_alive())
+
+                    deadline = time.time() + 3
+                    while time.time() < deadline and link.state != State.FINISHED:
+                        manager.tick()
+                        time.sleep(0.01)
+
+                    self.assertEqual(link.state, State.FINISHED, link.error)
+                    self.assertEqual(link.error, "")
+                    self.assertEqual(len(created), 2,
+                                     "Start during finalising Stop was lost")
+                    self.assertNotIn("attempts", link.meta)
+                    self.assertNotIn("next_try", link.meta)
+                    self.assertEqual(Path(link.path).read_bytes(),
+                                     b"finalising restart")
+            finally:
+                release_old.set()
                 manager.shutdown()
 
     def test_stop_links_holds_a_finalising_job_that_stops(self):

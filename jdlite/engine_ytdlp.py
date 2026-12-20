@@ -26,6 +26,10 @@ log = logging.getLogger(__name__)
 
 PROGRESS_TAG = "@@JDLITE@@"
 _PROGRESS_RE = re.compile(r"^@@JDLITE@@(\S*)\|(\S*)\|(\S*)\|(\S*)")
+#: Known yt-dlp post-processing lines emitted after the download has ended.
+_NO_CONNECTION_PREFIXES = (
+    "[ExtractAudio]", "[Merger]", "[VideoConvertor]", "[VideoRemuxer]",
+)
 
 
 def find_ytdlp(configured: str = "") -> str:
@@ -328,6 +332,7 @@ class YtdlpJob(JobBase):
         self.expected_size = expected_size
         self.known_name = known_name
         self.media = media or {}
+        self.connections = 0
         self._process: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
 
@@ -532,26 +537,27 @@ class YtdlpJob(JobBase):
                     eta = _num(match.group(4))
                     if total:
                         size = int(total)
+                    self._set_connections(1)
                     self._emit(
                         "progress",
                         downloaded=int(downloaded),
                         size=int(size) if size else None,
                         speed=speed,
-                        connections=1,
                         eta=eta,
                     )
                     continue
                 if line.startswith("[download]") and "%" in line:
                     parsed = self._parse_classic_progress(line)
                     if parsed:
+                        self._set_connections(1)
                         self._emit("progress", **parsed)
                     continue
                 if line.startswith("ERROR"):
                     errors.append(line.replace("ERROR:", "").strip())
-                if line.startswith(("[ExtractAudio]", "[Merger]", "[VideoConvertor]")):
+                if line.startswith(_NO_CONNECTION_PREFIXES):
                     # Downloading has ended; merge/remux work uses no network
                     # connection even while the yt-dlp process is still alive.
-                    self._emit("connections", connections=0)
+                    self._set_connections(0)
                     self._emit("log", level="info", message=line)
         finally:
             try:
@@ -562,7 +568,7 @@ class YtdlpJob(JobBase):
         self._process = None
         # The transfer is over; any merge/remux or container retry now runs
         # without a network connection.
-        self._emit("connections", connections=0)
+        self._set_connections(0)
         last_error = errors[-1] if errors else ""
         refused = any(self._container_error(error) for error in errors)
         return return_code, last_error, refused
@@ -625,7 +631,8 @@ class YtdlpJob(JobBase):
 
     def _parse_classic_progress(self, line: str) -> dict[str, Any] | None:
         match = re.search(
-            r"\[\s*(\d+(?:\.\d+)?)%\]\s+of\s+~?\s*([\d.]+)([KMG]i?B)"
+            r"(?:\[download\]\s+|\[\s*)(\d+(?:\.\d+)?)%\]?\s+of\s+~?\s*"
+            r"([\d.]+)([KMG]i?B)"
             r"(?:\s+at\s+([\d.]+)([KMG]i?B)/s)?(?:\s+ETA\s+([\d:]+))?",
             line,
         )
@@ -640,7 +647,6 @@ class YtdlpJob(JobBase):
             "downloaded": int(total * percent),
             "size": int(total),
             "speed": speed,
-            "connections": 1,
             "eta": None,
         }
 
@@ -669,6 +675,14 @@ class YtdlpJob(JobBase):
                     path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def _set_connections(self, count: int) -> None:
+        """Publish the number of live network connections."""
+        count = max(0, int(count))
+        if count == self.connections:
+            return
+        self.connections = count
+        self._emit("connections", connections=count)
 
     def _emit(self, kind: str, **payload: Any) -> None:
         with self._lock:
