@@ -1085,8 +1085,8 @@ class DownloadManager(QObject):
             log.info("added %s link(s) to %s", len(added_uids), package.name)
         return package, len(added_uids), added_uids
 
-    def _dest_for(self, package: Package, name: str, engine: str = "", *,
-                  folder: str = "") -> Path:
+    def _dest_candidate(self, package: Package, name: str, *,
+                        folder: str = "") -> Path:
         base = Path(self.settings.download_dir).expanduser()
         folder = (self._normalise_folder(folder)
                   or self._normalise_folder(package.folder) or (
@@ -1099,7 +1099,11 @@ class DownloadManager(QObject):
             target = chosen if chosen.is_absolute() else base / chosen
         else:
             target = base
-        candidate = target / sanitize_filename(name, "download")
+        return target / sanitize_filename(name, "download")
+
+    def _dest_for(self, package: Package, name: str, engine: str = "", *,
+                  folder: str = "") -> Path:
+        candidate = self._dest_candidate(package, name, folder=folder)
         if engine == "ytdlp":
             return unique_media_path(candidate, self._taken_paths)
         return unique_path(candidate, self._taken_paths)
@@ -1108,6 +1112,37 @@ class DownloadManager(QObject):
         """Destination for *link*, honoring an explicit folder pinned to it."""
         return self._dest_for(package, link.name, link.engine,
                               folder=link.folder)
+
+    def _choose_target(self, candidate: Path, engine: str,
+                       old_path: str) -> Path | None:
+        """Pick a free destination near *candidate* without temp-file clashes.
+
+        Reserved paths, existing files and broken symlinks are skipped. A
+        candidate whose own temp sidecars exist on disk or match another
+        link's reserved path is skipped too, so a move never mixes old, new
+        or foreign temp data. The link's own *old_path* is not a collision;
+        returning it means no move is needed.
+        """
+        old_keys = _path_keys(old_path) if old_path else set()
+        if old_keys and old_keys & _path_keys(candidate):
+            return Path(old_path)
+        reserved = set(self._taken_paths)
+        if old_path:
+            reserved.discard(old_path)
+        blocked: set[str] = set()
+        choose = unique_media_path if engine == "ytdlp" else unique_path
+        while True:
+            target = choose(candidate, reserved | blocked)
+            if old_keys and old_keys & _path_keys(target):
+                return Path(old_path)
+            if not target.is_symlink() and not any(
+                    str(path) in reserved or path.exists() or path.is_symlink()
+                    for path in download_artifacts(str(target), engine)):
+                return target
+            if str(target) in blocked:
+                # The numbered-name limit is exhausted; do not loop forever.
+                return None
+            blocked.add(str(target))
 
     @staticmethod
     def _temp_sidecars(path: str, engine: str,
@@ -1184,6 +1219,21 @@ class DownloadManager(QObject):
         except (OSError, RuntimeError, ValueError):
             return None
         return lexical
+
+    @classmethod
+    def _same_folder(cls, path: str, folder: Path) -> bool:
+        """True when *path* is already directly inside *folder*.
+
+        Resolved keys catch the same folder reached through a symlink, so
+        choosing it again never looks like a move to another folder.
+        """
+        if not path:
+            return False
+        parent = Path(path).parent
+        if parent == folder:
+            return True
+        key = cls._root_key(folder)
+        return bool(key) and key == cls._root_key(parent)
 
     def _append_remembered_root(self, key: str) -> None:
         if key in self._remembered_roots:
@@ -1344,9 +1394,12 @@ class DownloadManager(QObject):
 
     def _commit_relocation(self, package: Package, link: Link, target: Path,
                            old_path: str) -> bool:
-        """Move one link's partial files and publish its new destination."""
+        """Move one link's partial files and publish its new destination.
+
+        The old path stays reserved until the move succeeds, so a failed move
+        never releases the link's current destination.
+        """
         if old_path and not self._move_partials(old_path, target, link.engine):
-            self._taken_paths.add(old_path)
             return False
         if old_path:
             self._taken_paths.discard(old_path)
@@ -1363,11 +1416,11 @@ class DownloadManager(QObject):
         be moved and the link must stay on its old destination for a retry.
         """
         old_path = link.path
-        if old_path:
-            self._taken_paths.discard(old_path)
-        target = self._dest_for_link(package, link)
+        candidate = self._dest_candidate(package, link.name, folder=link.folder)
+        target = self._choose_target(candidate, link.engine, old_path)
+        if target is None:
+            return False, False
         if old_path and str(target) == old_path:
-            self._taken_paths.add(old_path)
             return True, False
         if not self._commit_relocation(package, link, target, old_path):
             return False, False
@@ -1436,23 +1489,20 @@ class DownloadManager(QObject):
         try:
             new_path.parent.mkdir(parents=True, exist_ok=True)
             for source, target in pairs:
-                if target.exists():
+                if target.exists() or target.is_symlink():
                     raise OSError(f"partial file already exists: {target}")
                 try:
                     shutil.move(str(source), str(target))
-                except OSError:
-                    if target.exists() and source.exists():
-                        try:
-                            target.unlink()
-                        except OSError:
-                            pass
+                except (OSError, shutil.Error):
+                    if source.exists():
+                        _remove_temp_path(target)
                     raise
                 moved.append((source, target))
-        except OSError:
+        except (OSError, shutil.Error):
             for source, target in reversed(moved):
                 try:
                     shutil.move(str(target), str(source))
-                except OSError:
+                except (OSError, shutil.Error):
                     pass
             return False
         return True
@@ -1478,25 +1528,12 @@ class DownloadManager(QObject):
         *target_dir*.
         """
         old_path = link.path
-        if old_path and Path(old_path).parent == target_dir:
+        if self._same_folder(old_path, target_dir):
             return True, False
-        if old_path:
-            self._taken_paths.discard(old_path)
         candidate = target_dir / sanitize_filename(link.name, "download")
-        blocked: set[str] = set()
-        while True:
-            taken = self._taken_paths | blocked
-            if link.engine == "ytdlp":
-                target = unique_media_path(candidate, taken)
-            else:
-                target = unique_path(candidate, taken)
-            pairs = (partial_sidecar_targets(old_path, str(target), link.engine)
-                     if old_path else [])
-            if not any(dest.exists() or dest.is_symlink()
-                       for _source, dest in pairs):
-                break
-            blocked.add(str(target))
-        if not self._commit_relocation(package, link, target, old_path):
+        target = self._choose_target(candidate, link.engine, old_path)
+        if target is None or not self._commit_relocation(
+                package, link, target, old_path):
             return False, False
         return True, True
 
@@ -1507,10 +1544,11 @@ class DownloadManager(QObject):
         if link.state == State.ACTIVE:
             # No job is running for this link any more.
             link.state = State.PAUSED
-        if link.state not in (State.QUEUED, State.PAUSED, State.FAILED,
-                              State.OFFLINE):
+        if link.state != State.PAUSED:
+            # Queued, failed and offline links already carry their own retry
+            # decision (for example an auto-retry delay); do not clear it.
             return False
-        if not self._queue_link(link, allow_queued=True):
+        if not self._queue_link(link):
             return False
         found = self._index.get(link.uid)
         self.linkUpdated.emit(link.uid)
@@ -1532,7 +1570,7 @@ class DownloadManager(QObject):
             if pending is not None and pending[1]:
                 self._pending_moves[uid] = (pending[0], False)
 
-    def _request_pause_for_move(self, uid: str, target_dir: Path) -> bool:
+    def _request_pause_for_move(self, uid: str, target_dir: Path) -> None:
         """Pause one running link so its partial files can move safely.
 
         The move runs later from ``_process_pending_moves`` after the job
@@ -1540,7 +1578,7 @@ class DownloadManager(QObject):
         """
         found = self._index.get(uid)
         if found is None:
-            return False
+            return
         _package, link = found
         previous = self._pending_moves.get(uid)
         resume = ((previous is not None and previous[1])
@@ -1548,26 +1586,25 @@ class DownloadManager(QObject):
         self._pending_moves[uid] = (target_dir, resume)
         job = self._jobs.get(uid)
         if job is None:
-            return True
+            return
         self._restart_after_job.discard(uid)
         job.request_stop(pause=True)
         if link.state in self.NON_PAUSABLE_STATES:
             # A challenged link is no longer transferable; the move runs once
             # the winding-down job clears its thread.
-            return True
+            return
         if self._is_finalising(job):
             # Let the last bytes publish: done settles as Finished and cancels
             # the move. If the final check stops instead, the link ends Paused
             # and the move runs after the thread ends.
-            return True
+            return
         self._settle_results()
         found = self._index.get(uid)
-        if found is None:
-            return True
-        if found[1].state in self.NON_PAUSABLE_STATES:
-            return True
-        self._set_state(uid, State.PAUSED)
-        return True
+        if found is not None and found[1].state == State.ACTIVE:
+            # Only a running transfer needs a temporary Paused state. Queued,
+            # paused or failed links keep their own state (and retry timer)
+            # until the job thread ends and the move runs.
+            self._set_state(uid, State.PAUSED)
 
     def _discard_deferred_retarget(self, uid: str) -> None:
         """Drop a link from a deferred folder retarget and settle its scope."""
@@ -1596,32 +1633,22 @@ class DownloadManager(QObject):
             return "failed"
         package, link = found
         self._discard_deferred_retarget(uid)
-        old_path = link.path
-        chosen_folder = str(target_dir)
-        if old_path and Path(old_path).parent == target_dir:
-            self._set_link_folder(link, chosen_folder)
-            if resume:
-                self._resume_after_move(link)
-            return "same"
-        ok, did_move = self._move_link_to_folder(package, link, target_dir)
+        ok, moved = self._move_link_to_folder(package, link, target_dir)
         if not ok:
             if not self._closing:
                 self.logMessage.emit(
                     "warning",
                     f"{link.name}: could not move partial files to {target_dir}")
-            if resume:
-                self._resume_after_move(link)
-            return "failed"
-        self._set_link_folder(link, chosen_folder)
-        if not did_move:
-            if resume:
-                self._resume_after_move(link)
-            return "same"
-        self._remember_root(target_dir)
-        self._dirty = True
+            outcome = "failed"
+        else:
+            self._set_link_folder(link, str(target_dir))
+            if moved:
+                self._remember_root(target_dir)
+                self._dirty = True
+            outcome = "moved" if moved else "same"
         if resume:
             self._resume_after_move(link)
-        return "moved"
+        return outcome
 
     def _process_pending_moves(self) -> None:
         """Move links whose active job has stopped, then resume them."""
@@ -1641,7 +1668,8 @@ class DownloadManager(QObject):
             if link.state in (State.FINISHED, State.SKIPPED, State.EXTRACTING,
                               State.UNVERIFIED):
                 self._pending_moves.pop(uid, None)
-                if not self._closing:
+                same_folder = self._same_folder(link.path, target_dir)
+                if not same_folder and not self._closing:
                     self.logMessage.emit(
                         "warning",
                         f"{link.name}: the download finished before it could "
@@ -1684,6 +1712,7 @@ class DownloadManager(QObject):
         # download folder change cannot re-root or move it.
         target_dir = Path(os.path.abspath(target_dir))
         moved = 0
+        pinned = False
         pending: set[str] = set()
         for uid in dict.fromkeys(uids):
             found = self._index.get(uid)
@@ -1696,14 +1725,25 @@ class DownloadManager(QObject):
                     f"{link.name}: only unfinished downloads can change location")
                 continue
             old_path = link.path
-            if old_path and Path(old_path).parent == target_dir:
-                # Already there: cancel a deferred move to another folder.
+            if self._same_folder(old_path, target_dir):
+                # Already there: pin this folder and cancel any pending move.
                 previous = self._pending_moves.pop(uid, None)
+                self._discard_deferred_retarget(uid)
+                if link.folder != str(target_dir):
+                    self._set_link_folder(link, str(target_dir))
+                    pinned = True
                 if previous is not None and previous[1]:
-                    self._resume_after_move(link)
+                    if uid in self._jobs:
+                        # Wait for the winding-down job to settle first. A
+                        # finalising job may still publish its result, and
+                        # queueing now would discard it.
+                        self._pending_moves[uid] = (target_dir, True)
+                    else:
+                        self._resume_after_move(link)
                 continue
             if uid in self._jobs:
-                if self._request_pause_for_move(uid, target_dir):
+                self._request_pause_for_move(uid, target_dir)
+                if link.state in self.CHANGE_LOCATION_STATES:
                     pending.add(uid)
                 continue
             previous = self._pending_moves.pop(uid, None)
@@ -1714,13 +1754,13 @@ class DownloadManager(QObject):
         self._process_pending_moves()
         accepted_pending = sum(1 for uid in pending
                                if uid in self._pending_moves)
-        if moved:
+        if moved or pinned or accepted_pending:
+            self._dirty = True
             self.save()
+        if moved:
             self.logMessage.emit(
                 "info", f"Moved {moved} unfinished download(s) to {target_dir}")
         if accepted_pending:
-            self._dirty = True
-            self.save()
             self.logMessage.emit(
                 "info",
                 f"Moving {accepted_pending} active download(s) to {target_dir} after pausing")
@@ -1904,7 +1944,11 @@ class DownloadManager(QObject):
         self._dirty = True
 
     def _stop_link(self, uid: str) -> None:
-        """Stop one Active or Queued link and hold it until a later Start."""
+        """Stop one Active, Queued or move-paused link; hold it until Start.
+
+        A link paused briefly for a location change keeps its pending move
+        but must not resume when that move finishes.
+        """
         found = self._index.get(uid)
         if not found:
             return
@@ -1912,6 +1956,7 @@ class DownloadManager(QObject):
         if link.state == State.PAUSED and uid in self._pending_moves:
             # A location change paused this link briefly; keep the Stop hold
             # so it does not resume until a deliberate Start.
+            self._cancel_pending_resume([uid])
             self._restart_after_job.discard(uid)
             job = self._jobs.get(uid)
             if job is not None:

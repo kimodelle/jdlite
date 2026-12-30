@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -2602,6 +2603,418 @@ class ManagerFeatureTest(unittest.TestCase):
                 finally:
                     manager.shutdown()
 
+    def test_change_link_location_stop_during_pending_move_holds_link_queued(self):
+        payload = bytes(range(256)) * 4096 + b"stop-move"
+        with tempfile.TemporaryDirectory() as tmp, \
+                LocalServer(payload, chunk_delay=0.03) as server:
+            root = Path(tmp)
+            first_dir = root / "first"
+            new_dir = root / "chosen"
+            new_dir.mkdir()
+            settings = Settings(download_dir=str(first_dir))
+            settings.chunks_per_file = 1
+            settings.max_concurrent = 1
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(first_dir), settings)
+                try:
+                    package = manager.add_package("StopMove")
+                    link = manager.add_link(
+                        package, url=server.url("/slow.bin"), name="slow.bin",
+                        size=len(payload))
+                    old_path = Path(link.path)
+                    old_part = Path(link.path + ".part")
+                    manager.start_links([link.uid])
+                    self._wait_until(
+                        manager,
+                        lambda: (link.state == State.ACTIVE
+                                 and old_part.exists()
+                                 and link.downloaded >= len(payload) // 2),
+                    )
+                    self.assertEqual(
+                        manager.change_link_location([link.uid], str(new_dir)), 1)
+                    self.assertEqual(link.state, State.PAUSED)
+                    manager.stop_links([link.uid])
+                    self.assertEqual(link.state, State.QUEUED)
+                    self.assertIn(link.uid, manager._stopped)
+
+                    new_path = new_dir / "slow.bin"
+                    new_part = Path(str(new_path) + ".part")
+                    self._wait_until(
+                        manager,
+                        lambda: (Path(link.path) == new_path
+                                 and new_part.exists()
+                                 and link.uid not in manager._threads),
+                    )
+                    # Stop cleared auto-resume: the moved link waits Queued.
+                    self.assertEqual(link.state, State.QUEUED)
+                    self.assertIn(link.uid, manager._stopped)
+                    self.assertFalse(old_part.exists())
+                    self.assertFalse(old_path.exists())
+
+                    manager.start_links([link.uid])
+                    self._wait_until(
+                        manager,
+                        lambda: (link.state == State.FINISHED
+                                 and link.uid not in manager._threads),
+                        timeout=20,
+                    )
+                    self.assertEqual(link.state, State.FINISHED, link.error)
+                    self.assertEqual(new_path.read_bytes(), payload)
+                    self.assertFalse(new_part.exists())
+                    self.assertLess(server.served(), len(payload) * 7 // 5)
+                finally:
+                    manager.shutdown()
+
+    def test_change_link_location_after_stop_keeps_queued_hold(self):
+        payload = bytes(range(256)) * 4096 + b"stop-then-move"
+        with tempfile.TemporaryDirectory() as tmp, \
+                LocalServer(payload, chunk_delay=0.03) as server:
+            root = Path(tmp)
+            first_dir = root / "first"
+            new_dir = root / "chosen"
+            new_dir.mkdir()
+            settings = Settings(download_dir=str(first_dir))
+            settings.chunks_per_file = 1
+            settings.max_concurrent = 1
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(first_dir), settings)
+                try:
+                    package = manager.add_package("StopThenMove")
+                    link = manager.add_link(
+                        package, url=server.url("/slow.bin"), name="slow.bin",
+                        size=len(payload))
+                    old_path = Path(link.path)
+                    old_part = Path(link.path + ".part")
+                    manager.start_links([link.uid])
+                    self._wait_until(
+                        manager,
+                        lambda: (link.state == State.ACTIVE
+                                 and old_part.exists()
+                                 and link.downloaded >= len(payload) // 2),
+                    )
+                    manager.stop_links([link.uid])
+                    self.assertEqual(link.state, State.QUEUED)
+                    self.assertIn(link.uid, manager._jobs)
+                    self.assertEqual(
+                        manager.change_link_location([link.uid], str(new_dir)), 1)
+                    # The Stop hold and Queued state survive while the old job
+                    # winds down; the link must not be demoted to Paused.
+                    self.assertEqual(link.state, State.QUEUED)
+                    self.assertIn(link.uid, manager._stopped)
+                    self.assertIn(link.uid, manager._pending_moves)
+
+                    new_path = new_dir / "slow.bin"
+                    new_part = Path(str(new_path) + ".part")
+                    self._wait_until(
+                        manager,
+                        lambda: (Path(link.path) == new_path
+                                 and new_part.exists()
+                                 and link.uid not in manager._threads),
+                    )
+                    self.assertEqual(link.state, State.QUEUED)
+                    self.assertIn(link.uid, manager._stopped)
+                    self.assertFalse(old_part.exists())
+
+                    manager.start_links([link.uid])
+                    self._wait_until(
+                        manager,
+                        lambda: (link.state == State.FINISHED
+                                 and link.uid not in manager._threads),
+                        timeout=20,
+                    )
+                    self.assertEqual(link.state, State.FINISHED, link.error)
+                    self.assertEqual(new_path.read_bytes(), payload)
+                    self.assertLess(server.served(), len(payload) * 7 // 5)
+                finally:
+                    manager.shutdown()
+
+    def test_change_link_location_to_current_folder_pins_and_waits_for_finalising_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_dir = root / "downloads"
+            other_dir = root / "other"
+            other_dir.mkdir()
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(default_dir))
+                manager._running = False
+                try:
+                    package = manager.add_package("Current")
+                    link = manager.add_link(
+                        package, url="https://example.test/a.bin", name="a.bin",
+                        skip_duplicates=False)
+                    link.state = State.QUEUED
+                    current_dir = Path(link.path).parent
+                    self.assertEqual(
+                        manager.change_link_location([link.uid], str(current_dir)), 0)
+                    self.assertEqual(link.folder, str(current_dir))
+                    manager.settings.download_dir = str(root / "later")
+                    manager.tick()
+                    self.assertEqual(Path(link.path), current_dir / "a.bin")
+
+                    class _FinalisingJob:
+                        finalising = True
+                        completed = None
+
+                    # Choosing the current folder while an active move waits on
+                    # a finalising job must keep the resume pending until the
+                    # job settles, not queue over it and discard its result.
+                    link.state = State.ACTIVE
+                    link.folder = ""
+                    manager._pending_moves[link.uid] = (other_dir, True)
+                    manager._jobs[link.uid] = _FinalisingJob()
+                    self.assertEqual(
+                        manager.change_link_location([link.uid], str(current_dir)), 0)
+                    self.assertEqual(link.state, State.ACTIVE)
+                    self.assertEqual(manager._pending_moves.get(link.uid),
+                                     (Path(os.path.abspath(current_dir)), True))
+                    self.assertEqual(link.folder, str(current_dir))
+                    # If the finalising job stops without a result, the link
+                    # resumes in its pinned folder after the thread is gone.
+                    manager._jobs.pop(link.uid, None)
+                    link.state = State.PAUSED
+                    manager.tick()
+                    self.assertNotIn(link.uid, manager._pending_moves)
+                    self.assertEqual(link.state, State.QUEUED)
+                    self.assertEqual(Path(link.path), current_dir / "a.bin")
+
+                    # A finished download in the chosen folder is dropped
+                    # without a false "finished before it could change" note.
+                    messages: list[str] = []
+                    manager.logMessage.connect(
+                        lambda level, message: messages.append(message))
+                    link.state = State.ACTIVE
+                    manager._pending_moves[link.uid] = (other_dir, True)
+                    manager._jobs[link.uid] = _FinalisingJob()
+                    self.assertEqual(
+                        manager.change_link_location([link.uid], str(current_dir)), 0)
+                    manager._jobs.pop(link.uid, None)
+                    link.state = State.FINISHED
+                    manager.tick()
+                    self.assertNotIn(link.uid, manager._pending_moves)
+                    self.assertFalse(
+                        [message for message in messages
+                         if "change location" in message])
+                finally:
+                    manager.shutdown()
+
+    def test_global_folder_change_avoids_existing_partial_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "first"
+            later = root / "later"
+            settings = Settings(download_dir=str(first))
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(first), settings)
+                try:
+                    package = manager.add_package("Pkg")
+                    link = manager.add_link(
+                        package, url="https://example.test/a.bin", name="a.bin",
+                        skip_duplicates=False)
+                    link.state = State.PAUSED
+                    old_path = Path(link.path)
+                    old_part = Path(str(old_path) + ".part")
+                    old_part.parent.mkdir(parents=True, exist_ok=True)
+                    old_part.write_bytes(b"old partial")
+                    orphan = later / "Pkg" / "a.bin.part"
+                    orphan.parent.mkdir(parents=True, exist_ok=True)
+                    orphan.write_bytes(b"orphan partial")
+                    settings.download_dir = str(later)
+                    self.assertTrue(manager.sync_download_dir())
+                    target = later / "Pkg" / "a (1).bin"
+                    self.assertEqual(Path(link.path), target)
+                    self.assertEqual(Path(str(target) + ".part").read_bytes(),
+                                     b"old partial")
+                    self.assertFalse(old_part.exists())
+                    self.assertEqual(orphan.read_bytes(), b"orphan partial")
+                finally:
+                    manager.shutdown()
+
+    def test_pending_move_preserves_failed_and_retry_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "first"
+            chosen = root / "chosen"
+            chosen.mkdir()
+            settings = Settings(download_dir=str(first))
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(first), settings)
+                manager._running = False
+                try:
+                    package = manager.add_package("RetryState")
+                    queued = manager.add_link(
+                        package, url="https://example.test/q.bin", name="q.bin",
+                        skip_duplicates=False)
+                    failed = manager.add_link(
+                        package, url="https://example.test/f.bin", name="f.bin",
+                        skip_duplicates=False)
+                    queued.state = State.QUEUED
+                    queued.meta.update({"attempts": 2, "auto_retry": True,
+                                        "next_try": time.time() + 120})
+                    failed.state = State.FAILED
+                    failed.error = "HTTP 404"
+                    # A pending move with resume=True whose old job failed
+                    # must keep the retry delay or terminal failure decision.
+                    manager._pending_moves[queued.uid] = (chosen, True)
+                    manager._pending_moves[failed.uid] = (chosen, True)
+                    manager._process_pending_moves()
+                    self.assertEqual(Path(queued.path), chosen / "q.bin")
+                    self.assertEqual(queued.state, State.QUEUED)
+                    self.assertEqual(queued.meta.get("attempts"), 2)
+                    self.assertTrue(queued.meta.get("auto_retry"))
+                    self.assertGreater(queued.meta.get("next_try", 0),
+                                       time.time() + 60)
+                    self.assertEqual(Path(failed.path), chosen / "f.bin")
+                    self.assertEqual(failed.state, State.FAILED)
+                    self.assertEqual(failed.error, "HTTP 404")
+                finally:
+                    manager.shutdown()
+
+    def test_change_location_same_folder_via_symlink_keeps_partial_and_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            default = root / "downloads"
+            settings = Settings(download_dir=str(default))
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(default), settings)
+                manager._running = False
+                try:
+                    package = manager.add_package("Links", folder=str(real))
+                    link = manager.add_link(
+                        package, url="https://example.test/a.bin", name="a.bin",
+                        skip_duplicates=False)
+                    part = Path(str(link.path) + ".part")
+                    part.write_bytes(b"partial")
+                    self.assertEqual(
+                        manager.change_link_location([link.uid], str(alias)), 0)
+                    self.assertEqual(link.path, str(real / "a.bin"))
+                    self.assertEqual(link.folder, str(alias))
+                    self.assertEqual(part.read_bytes(), b"partial")
+                    self.assertEqual([entry.name for entry in real.iterdir()],
+                                     ["a.bin.part"])
+                finally:
+                    manager.shutdown()
+
+    def test_global_folder_change_via_symlink_alias_keeps_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            settings = Settings(download_dir=str(real))
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(real), settings)
+                manager._running = False
+                try:
+                    package = manager.add_package("Pkg")
+                    paused = manager.add_link(
+                        package, url="https://example.test/a.bin", name="a.bin",
+                        skip_duplicates=False)
+                    paused.state = State.PAUSED
+                    part = Path(str(paused.path) + ".part")
+                    part.parent.mkdir(parents=True, exist_ok=True)
+                    part.write_bytes(b"partial")
+                    unverified = manager.add_link(
+                        package, url="https://example.test/b.bin", name="b.bin",
+                        skip_duplicates=False)
+                    unverified.state = State.UNVERIFIED
+                    Path(unverified.path).write_bytes(b"existing")
+                    old_a = Path(paused.path)
+                    old_b = Path(unverified.path)
+                    settings.download_dir = str(alias)
+                    self.assertFalse(manager.sync_download_dir())
+                    self.assertEqual(Path(paused.path), old_a)
+                    self.assertEqual(Path(unverified.path), old_b)
+                    self.assertEqual(part.read_bytes(), b"partial")
+                    self.assertEqual(Path(unverified.path).read_bytes(), b"existing")
+                    self.assertEqual(
+                        sorted(entry.name for entry in (real / "Pkg").iterdir()),
+                        ["a.bin.part", "b.bin"])
+                finally:
+                    manager.shutdown()
+
+    def test_change_location_skips_broken_symlink_and_reserved_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default = root / "downloads"
+            dest = root / "dest"
+            dest.mkdir()
+            settings = Settings(download_dir=str(default))
+            with mock.patch.object(DownloadManager, "_store_path",
+                                   return_value=root / "downloads.json"):
+                manager = self._manager(str(default), settings)
+                manager._running = False
+                try:
+                    package = manager.add_package("Pkg")
+                    # Another queued link owns dest/a.bin.part, though it has
+                    # no file on disk yet.
+                    other = manager.add_link(
+                        package, url="https://example.test/a.bin.part",
+                        name="a.bin.part", skip_duplicates=False)
+                    self.assertEqual(
+                        manager.change_link_location([other.uid], str(dest)), 1)
+                    self.assertEqual(Path(other.path), dest / "a.bin.part")
+                    broken = dest / "a (1).bin"
+                    broken.symlink_to(dest / "missing")
+                    moving = manager.add_link(
+                        package, url="https://example.test/a.bin", name="a.bin",
+                        skip_duplicates=False)
+                    old_part = Path(str(moving.path) + ".part")
+                    old_part.parent.mkdir(parents=True, exist_ok=True)
+                    old_part.write_bytes(b"partial")
+                    self.assertEqual(
+                        manager.change_link_location([moving.uid], str(dest)), 1)
+                    target = dest / "a (2).bin"
+                    self.assertEqual(Path(moving.path), target)
+                    self.assertEqual(Path(str(target) + ".part").read_bytes(),
+                                     b"partial")
+                    self.assertFalse(old_part.exists())
+                    self.assertTrue(broken.is_symlink())
+                    self.assertEqual(Path(other.path), dest / "a.bin.part")
+                    self.assertFalse((dest / "a.bin").exists())
+                finally:
+                    manager.shutdown()
+
+    def test_move_partials_rolls_back_when_a_later_move_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_path = root / "old" / "a.bin"
+            new_path = root / "new" / "a.bin"
+            old_path.parent.mkdir(parents=True)
+            old_part = Path(str(old_path) + ".part")
+            old_part.write_bytes(b"partial")
+            old_temp = Path(str(old_path) + ".temp")
+            old_temp.mkdir()
+            (old_temp / "chunk").write_bytes(b"chunk")
+            real_move = shutil.move
+            calls = []
+
+            def flaky_move(source, target):
+                calls.append((Path(source), Path(target)))
+                if len(calls) == 2:
+                    raise OSError("blocked move")
+                return real_move(source, target)
+
+            with mock.patch("jdlite.manager.shutil.move", side_effect=flaky_move):
+                self.assertFalse(DownloadManager._move_partials(
+                    str(old_path), new_path, "http"))
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(old_part.read_bytes(), b"partial")
+            self.assertEqual((old_temp / "chunk").read_bytes(), b"chunk")
+            self.assertFalse(Path(str(new_path) + ".part").exists())
+            self.assertFalse(Path(str(new_path) + ".temp").exists())
+
     def test_change_link_location_moves_active_ytdlp_partial_and_resumes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2958,18 +3371,17 @@ class ManagerFeatureTest(unittest.TestCase):
                     old_part.parent.mkdir(parents=True, exist_ok=True)
                     old_part.write_bytes(b"partial")
                     new_path = second_dir / "Blocked" / "blocked.bin"
-                    stale_target = Path(str(new_path) + ".part")
-                    stale_target.parent.mkdir(parents=True, exist_ok=True)
-                    stale_target.write_bytes(b"stale")
 
                     settings.download_dir = str(second_dir)
                     manager._running = False
-                    manager.tick()
+                    with mock.patch.object(manager, "_move_partials",
+                                           return_value=False) as move:
+                        manager.tick()
+                        self.assertTrue(move.called)
                     self.assertEqual(Path(link.path), old_path)
                     self.assertTrue(old_part.exists())
-                    self.assertEqual(stale_target.read_bytes(), b"stale")
+                    self.assertFalse(Path(str(new_path) + ".part").exists())
 
-                    stale_target.unlink()
                     manager.tick()
                     self.assertEqual(Path(link.path), new_path)
                     self.assertTrue(Path(str(new_path) + ".part").exists())
