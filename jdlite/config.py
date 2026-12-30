@@ -165,6 +165,7 @@ class Settings:
 
     # Behaviour
     auto_start: bool = True
+    auto_retry_failed: bool = False
     auto_extract: bool = False
     extract_delete_archive: bool = False
     extract_subfolder: bool = True
@@ -254,7 +255,7 @@ class Settings:
         if not settings.download_dir:
             settings.download_dir = str(user_downloads_dir())
         settings.max_concurrent = max(1, min(16, settings.max_concurrent))
-        settings.chunks_per_file = max(1, min(16, settings.chunks_per_file))
+        settings.chunks_per_file = max(1, min(99, settings.chunks_per_file))
         settings.max_per_host = max(1, min(16, settings.max_per_host))
         settings.retries = max(0, min(20, settings.retries))
         settings.speed_limit_kib = max(0, settings.speed_limit_kib)

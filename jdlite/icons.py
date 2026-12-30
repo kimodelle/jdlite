@@ -110,6 +110,13 @@ def _draw(name: str, painter: QPainter, color: QColor) -> None:
         painter.drawEllipse(QPointF(32, 32), 18, 18)
         painter.drawLine(QPointF(32, 32), QPointF(32, 20))
         painter.drawLine(QPointF(32, 32), QPointF(42, 37))
+    elif name == "threads":
+        _pen(painter, color, 4.0)
+        for x in (20.0, 32.0, 44.0):
+            painter.drawLine(QPointF(x, 13), QPointF(x, 48))
+            painter.drawPolyline(QPolygonF([
+                QPointF(x - 6, 42), QPointF(x, 49), QPointF(x + 6, 42),
+            ]))
     elif name == "speed":
         _pen(painter, color, 4.5)
         painter.drawArc(QRectF(12, 16, 40, 40), 0, 180 * 16)

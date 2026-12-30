@@ -620,6 +620,7 @@ class AgentAPITest(unittest.TestCase):
         initial = api.dispatch("config_get")["settings"]
         self.assertEqual(initial["max_concurrent"], 2)
         self.assertFalse(initial["show_gui_when_headless"])
+        self.assertFalse(initial["auto_retry_failed"])
         self.assertNotIn("password", initial)
         self.assertNotIn("extract_passwords", initial)
         self.assertNotIn("proxy", initial)
@@ -630,7 +631,7 @@ class AgentAPITest(unittest.TestCase):
         updated = api.dispatch("config_set", {
             "show_gui_when_headless": True,
             "max_concurrent": 5,
-            "chunks_per_file": 3,
+            "chunks_per_file": 99,
             "max_per_host": 4,
             "retries": 2,
             "timeout": 60,
@@ -639,6 +640,7 @@ class AgentAPITest(unittest.TestCase):
             "download_dir": str(new_dir),
             "folder_per_package": False,
             "auto_start": False,
+            "auto_retry_failed": True,
             "auto_extract": True,
             "extract_delete_archive": True,
             "extract_subfolder": False,
@@ -649,7 +651,8 @@ class AgentAPITest(unittest.TestCase):
         self.assertEqual(updated["updated"], sorted(updated["updated"]))
         summary = updated["settings"]
         self.assertEqual(summary["max_concurrent"], 5)
-        self.assertEqual(summary["chunks_per_file"], 3)
+        self.assertEqual(summary["chunks_per_file"], 99)
+        self.assertTrue(summary["auto_retry_failed"])
         self.assertEqual(summary["max_per_host"], 4)
         self.assertEqual(summary["retries"], 2)
         self.assertEqual(summary["timeout"], 60)
@@ -671,6 +674,8 @@ class AgentAPITest(unittest.TestCase):
         self.assertTrue(saved.show_gui_when_headless)
         self.assertEqual(saved.download_dir, str(new_dir))
         self.assertFalse(saved.folder_per_package)
+        self.assertTrue(saved.auto_retry_failed)
+        self.assertEqual(saved.chunks_per_file, 99)
         self.assertTrue(saved.speed_limit_enabled)
         self.assertEqual(saved.speed_limit_kib, 128)
         self.assertEqual(api.manager._destination_scope_at,
@@ -680,6 +685,7 @@ class AgentAPITest(unittest.TestCase):
             {"password": "x"},
             {"max_concurrent": "5"},
             {"max_concurrent": 99},
+            {"chunks_per_file": 100},
             {"timeout": True},
             {"download_dir": "relative/path"},
             {"ytdlp_path": None},
@@ -692,7 +698,7 @@ class AgentAPITest(unittest.TestCase):
             api.dispatch("config_set", {})
         self.assertEqual(caught.exception.code, "invalid_params")
         logged = log.query(tool="config_set", code="invalid_params", limit=100)
-        self.assertEqual(len(logged), 7)
+        self.assertEqual(len(logged), 8)
         self.assertTrue(all(item["origin"] == "tool" for item in logged))
         cleared = api.dispatch("log_clear")
         self.assertTrue(cleared["cleared"])
@@ -763,9 +769,15 @@ class AgentAPITest(unittest.TestCase):
             window.hide()
             self.assertFalse(window.isVisible())
             api.dispatch("config_set", {"max_concurrent": 4})
+            api.dispatch("config_set", {"chunks_per_file": 99})
+            api.dispatch("config_set", {"auto_retry_failed": True})
             window._periodic()
             self.assertEqual(window.concurrent_box.value(), 4,
                              "the toolbar selector ignored the agent config")
+            self.assertEqual(window.threads_box.value(), 99,
+                             "the threads selector ignored the agent config")
+            self.assertTrue(window.auto_retry_button.isChecked(),
+                            "the auto-retry button ignored the agent config")
             self.assertFalse(window.isVisible())
             self.assertFalse(api.dispatch("status")["gui_open"])
 

@@ -65,6 +65,8 @@ class Link:
     error: str = ""
     comment: str = ""
     path: str = ""
+    #: Explicit folder chosen for this link; empty follows the package/default.
+    folder: str = ""
     engine: str = "http"
     priority: int = 0
     added: float = field(default_factory=time.time)
@@ -137,6 +139,7 @@ class Link:
             "error": self.error,
             "comment": self.comment,
             "path": self.path,
+            "folder": self.folder,
             "engine": self.engine,
             "priority": self.priority,
             "added": self.added,
@@ -148,7 +151,8 @@ class Link:
     def from_dict(cls, data: dict[str, Any]) -> "Link":
         known = {
             "uid", "url", "name", "size", "downloaded", "state", "host", "error",
-            "comment", "path", "engine", "priority", "added", "finished", "meta",
+            "comment", "path", "folder", "engine", "priority", "added", "finished",
+            "meta",
         }
         return cls(**{key: value for key, value in data.items() if key in known})
 

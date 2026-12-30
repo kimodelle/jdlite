@@ -299,21 +299,9 @@ class MainWindow(QMainWindow):
         for key in ("add", "start", "pause", "stop"):
             toolbar.addAction(self._actions[key])
         toolbar.addSeparator()
-        for key in ("remove", "clean", "clean_errors"):
-            toolbar.addAction(self._actions[key])
-        toolbar.addSeparator()
-        for key in ("settings", "accounts", "scheduler", "stats"):
-            toolbar.addAction(self._actions[key])
-        for key in ("settings", "accounts", "scheduler", "stats", "remove", "clean",
-                    "clean_errors"):
-            button = toolbar.widgetForAction(self._actions[key])
-            if isinstance(button, QToolButton):
-                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
 
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        toolbar.addWidget(spacer)
-
+        # Keep the selectors before the expanding spacer so a narrow window
+        # puts the secondary action icons into the overflow menu first.
         concurrent_label = QLabel()
         concurrent_label.setPixmap(icon("download", self._colors["dim"], 32).pixmap(18, 18))
         concurrent_label.setToolTip("Simultaneous downloads")
@@ -344,6 +332,36 @@ class MainWindow(QMainWindow):
         self.speed_box.setFixedWidth(128)
         self.speed_box.valueChanged.connect(self._speed_limit_changed)
         toolbar.addWidget(self.speed_box)
+
+        threads_label = QLabel()
+        threads_label.setPixmap(icon("threads", self._colors["dim"], 32).pixmap(18, 18))
+        threads_label.setToolTip("Threads per download")
+        toolbar.addWidget(threads_label)
+        self.threads_box = QSpinBox()
+        self.threads_box.setRange(1, 99)
+        self.threads_box.setValue(int(self.settings.chunks_per_file))
+        self.threads_box.setSuffix(" threads")
+        self.threads_box.setKeyboardTracking(False)
+        self.threads_box.setFixedWidth(
+            self.threads_box.fontMetrics().horizontalAdvance("99 threads") + 42)
+        self.threads_box.setToolTip("Threads per download (1-99)")
+        self.threads_box.setAccessibleName("Threads per download")
+        self.threads_box.valueChanged.connect(self._threads_changed)
+        toolbar.addWidget(self.threads_box)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+        for key in ("remove", "clean", "clean_errors"):
+            toolbar.addAction(self._actions[key])
+        toolbar.addSeparator()
+        for key in ("settings", "accounts", "scheduler", "stats"):
+            toolbar.addAction(self._actions[key])
+        for key in ("settings", "accounts", "scheduler", "stats", "remove", "clean",
+                    "clean_errors"):
+            button = toolbar.widgetForAction(self._actions[key])
+            if isinstance(button, QToolButton):
+                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
 
         toolbar.addSeparator()
         self.clipboard_button = QToolButton()
@@ -376,6 +394,15 @@ class MainWindow(QMainWindow):
         self.filter.setClearButtonEnabled(True)
         self.filter.textChanged.connect(self._filter_changed)
         top.addWidget(self.filter, 1)
+        self.auto_retry_button = QPushButton("Auto-retry failed")
+        self.auto_retry_button.setProperty("flat", True)
+        self.auto_retry_button.setCheckable(True)
+        self.auto_retry_button.setChecked(bool(self.settings.auto_retry_failed))
+        self.auto_retry_button.setToolTip(
+            "Automatically retry failed or errored downloads, including "
+            "provider wait limits, and resume from temporary files")
+        self.auto_retry_button.toggled.connect(self._auto_retry_toggled)
+        top.addWidget(self.auto_retry_button)
         clean = QPushButton("Clean finished")
         clean.setProperty("flat", True)
         clean.clicked.connect(self._clean_finished)
@@ -598,6 +625,7 @@ class MainWindow(QMainWindow):
 
     def _periodic(self) -> None:
         self._sync_toolbar_controls()
+        self._sync_auto_retry_button()
         self.tree.refresh_packages()
         self._refresh_tabs()
         self._clipboard_source.poll()
@@ -708,6 +736,25 @@ class MainWindow(QMainWindow):
         self.settings.max_concurrent = int(value)
         save_settings(self.settings)
         self._log("info", f"Simultaneous downloads: {value}")
+
+    def _threads_changed(self, value: int) -> None:
+        self.settings.chunks_per_file = int(value)
+        save_settings(self.settings)
+        self._log("info", f"Threads per download: {value}")
+
+    def _auto_retry_toggled(self, checked: bool) -> None:
+        count = self.manager.set_auto_retry_enabled(bool(checked))
+        save_settings(self.settings)
+        if checked:
+            self._log("info", "Automatic retry of failed downloads: on")
+            if count:
+                self.statusBar().showMessage(
+                    f"Automatic retry on; {count} failed download(s) queued", 4000)
+        else:
+            self._log("info", "Automatic retry of failed downloads: off")
+            if count:
+                self.statusBar().showMessage(
+                    f"Automatic retry off; {count} retry wait(s) cancelled", 4000)
 
     def _toggle_clipboard(self) -> None:
         self._set_clipboard_monitor(self.actions["clipboard"].isChecked())
@@ -1063,6 +1110,8 @@ class MainWindow(QMainWindow):
             self._rename_file(uids[0])
         elif action == "quality":
             self._choose_quality(uids[0])
+        elif action == "change_location":
+            self._change_link_location(uids)
 
     def _rename_package(self, package_uid: str) -> None:
         package = self.manager.find_package(package_uid)
@@ -1083,6 +1132,25 @@ class MainWindow(QMainWindow):
         if not self.manager.rename_link(uid, name):
             self.statusBar().showMessage(
                 "Rename is only available before download data is written", 5000)
+
+    def _change_link_location(self, uids: list[str]) -> None:
+        start = str(Path(self.settings.download_dir))
+        for uid in uids:
+            found = self.manager.lookup(uid)
+            if found and found[1].path:
+                start = str(Path(found[1].path).parent)
+                break
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Change download location", start)
+        if not chosen:
+            return
+        moved = self.manager.change_link_location(uids, chosen)
+        if moved:
+            self.statusBar().showMessage(
+                f"Moving {moved} unfinished download(s) to {chosen}", 4000)
+        else:
+            self.statusBar().showMessage(
+                "No unfinished download changed location", 4000)
 
     def _on_selection(self, info: dict) -> None:
         count = int(info.get("count") or 0)
@@ -1458,12 +1526,28 @@ class MainWindow(QMainWindow):
         self.speed_box.setToolTip(
             "Global speed limit" if self.settings.speed_limit_enabled
             else "No global speed limit (set a value to enable one)")
+        threads = int(self.settings.chunks_per_file)
+        if self.threads_box.value() != threads:
+            self.threads_box.blockSignals(True)
+            self.threads_box.setValue(threads)
+            self.threads_box.blockSignals(False)
+
+    def _sync_auto_retry_button(self) -> None:
+        enabled = bool(self.settings.auto_retry_failed)
+        if self.auto_retry_button.isChecked() != enabled:
+            self.auto_retry_button.blockSignals(True)
+            self.auto_retry_button.setChecked(enabled)
+            self.auto_retry_button.blockSignals(False)
 
     def _apply_settings_to_ui(self) -> None:
         self._sync_toolbar_controls()
+        self._sync_auto_retry_button()
         editor = self.speed_box.lineEdit()
         if editor is not None:
             editor.deselect()  # do not start up with the value highlighted
+        threads_editor = self.threads_box.lineEdit()
+        if threads_editor is not None:
+            threads_editor.deselect()
         self.actions["clipboard"].blockSignals(True)
         self.actions["clipboard"].setChecked(self.settings.clipboard_monitor)
         self.actions["clipboard"].blockSignals(False)

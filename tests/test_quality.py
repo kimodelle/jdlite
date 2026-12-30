@@ -395,6 +395,21 @@ class ManagerQualityTest(unittest.TestCase):
         self.assertEqual(link.name, "Clip.webm")
         self.assertEqual(Path(link.path), self.tmp / "Clip" / "Clip.webm")
 
+    def test_quality_change_keeps_pinned_link_folder(self):
+        link = self._link()
+        chosen = self.tmp / "chosen"
+        chosen.mkdir()
+        self.assertEqual(
+            self.manager.change_link_location([link.uid], str(chosen)), 1)
+        self.assertEqual(link.folder, str(chosen))
+        self.assertEqual(Path(link.path), chosen / "Clip.webm")
+        self.assertTrue(self.manager.set_quality(link.uid, {
+            "format": "137+140/137", "container": "mp4", "ext": "mp4",
+            "label": "1080p · mp4", "size": 1_100_000}))
+        self.assertEqual(link.name, "Clip.mp4")
+        self.assertEqual(Path(link.path), chosen / "Clip.mp4")
+        self.assertEqual(link.folder, str(chosen))
+
     def test_quality_is_shown_in_the_download_row(self):
         link = self._link()
         self.assertTrue(self.manager.set_quality(link.uid, {

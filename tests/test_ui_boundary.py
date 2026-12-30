@@ -665,6 +665,127 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                 self.assertEqual(box.value(), 5,
                                  "the selector stayed stale after settings changed")
 
+    def test_threads_per_download_selector_updates_chunks(self):
+        with (tempfile.TemporaryDirectory() as config_tmp,
+              tempfile.TemporaryDirectory() as tmp):
+            config = Path(config_tmp) / "config"
+            with self._window(tmp, config, archive=False) as (window, manager):
+                box = window.threads_box
+                self.assertTrue(box.isVisible(),
+                                "the threads per download selector is hidden")
+                self.assertIs(box.parentWidget(), window.toolbar)
+                order = [window.toolbar.widgetForAction(action)
+                         for action in window.toolbar.actions()]
+                order = [widget for widget in order if widget is not None]
+                speed_index = order.index(window.speed_box)
+                self.assertEqual(order.index(box), speed_index + 2,
+                                 "the selector is not next to the speed selector")
+                self.assertIsInstance(order[speed_index + 1], QLabel)
+                self.assertEqual(box.minimum(), 1)
+                self.assertEqual(box.maximum(), 99)
+                self.assertEqual(box.value(), 2,
+                                 "the selector ignored settings.chunks_per_file")
+                self.assertEqual(box.accessibleName(), "Threads per download")
+                self.assertIn("Threads per download", box.toolTip())
+                self.assertEqual(box.suffix(), " threads")
+                self.assertGreaterEqual(
+                    box.lineEdit().width(),
+                    box.lineEdit().fontMetrics().horizontalAdvance("99 threads"),
+                    "the widest selector text is clipped")
+                self.assertEqual(
+                    Settings.from_dict({"chunks_per_file": 500}).chunks_per_file, 99)
+
+                with mock.patch("jdlite.config.config_dir", return_value=config):
+                    box.setValue(99)
+                self.assertEqual(window.settings.chunks_per_file, 99)
+                self.assertEqual(manager.settings.chunks_per_file, 99)
+                saved = json.loads((config / "settings.json").read_text(
+                    encoding="utf-8"))
+                self.assertEqual(saved["chunks_per_file"], 99,
+                                 "the selector did not persist the thread count")
+
+                window.settings.chunks_per_file = 32
+                window._apply_settings_to_ui()
+                self.assertEqual(box.value(), 32,
+                                 "the selector stayed stale after Settings changed")
+                window.settings.chunks_per_file = 48
+                window._periodic()
+                self.assertEqual(box.value(), 48,
+                                 "the selector stayed stale after settings changed")
+
+                # Both selectors stay visible at the minimum window width.
+                window.resize(920, 700)
+                self.app.processEvents()
+                self.assertTrue(window.speed_box.isVisible(),
+                                "the speed selector overflowed at 920 px")
+                self.assertTrue(box.isVisible(),
+                                "the threads selector overflowed at 920 px")
+
+    def test_auto_retry_button_toggles_and_queues_failed_downloads(self):
+        with (tempfile.TemporaryDirectory() as config_tmp,
+              tempfile.TemporaryDirectory() as tmp):
+            config = Path(config_tmp) / "config"
+            with self._window(tmp, config, archive=False) as (window, manager):
+                button = window.auto_retry_button
+                self.assertTrue(button.isVisible())
+                self.assertTrue(button.isCheckable())
+                self.assertFalse(button.isChecked())
+                self.assertIn("retry", button.toolTip().lower())
+                self.assertIn("failed", button.text().lower())
+                package = manager.add_package("Retry")
+                link = manager.add_link(
+                    package, url="https://example.test/problem.bin",
+                    name="problem.bin", skip_duplicates=False)
+                link.state = State.FAILED
+                link.error = "HTTP 403"
+
+                with mock.patch("jdlite.config.config_dir", return_value=config):
+                    button.click()
+                self.assertTrue(button.isChecked())
+                self.assertTrue(window.settings.auto_retry_failed)
+                self.assertTrue(manager.settings.auto_retry_failed)
+                self.assertEqual(link.state, State.QUEUED,
+                                 "the button did not queue a failed download")
+                self.assertEqual(link.error, "")
+                self.assertNotIn("attempts", link.meta)
+                saved = json.loads((config / "settings.json").read_text(
+                    encoding="utf-8"))
+                self.assertTrue(saved["auto_retry_failed"],
+                                "the button did not persist the setting")
+
+                with mock.patch("jdlite.config.config_dir", return_value=config):
+                    button.click()
+                self.assertFalse(button.isChecked())
+                self.assertFalse(window.settings.auto_retry_failed)
+                saved = json.loads((config / "settings.json").read_text(
+                    encoding="utf-8"))
+                self.assertFalse(saved["auto_retry_failed"])
+
+                # Turning the button off cancels a retry that is waiting.
+                window.settings.auto_retry_failed = True
+                manager.settings.auto_retry_failed = True
+                link.state = State.ACTIVE
+                link.meta.pop("attempts", None)
+                manager._on_failed(package, link, "HTTP 503")
+                self.assertEqual(link.state, State.QUEUED)
+                self.assertTrue(link.meta.get("auto_retry"))
+                window._periodic()
+                self.assertTrue(button.isChecked())
+                with mock.patch("jdlite.config.config_dir", return_value=config):
+                    button.click()
+                self.assertFalse(button.isChecked())
+                self.assertEqual(link.state, State.FAILED)
+                self.assertNotIn("next_try", link.meta)
+                self.assertNotIn("auto_retry", link.meta)
+
+                # External settings changes update the button on the next tick.
+                window.settings.auto_retry_failed = True
+                window._periodic()
+                self.assertTrue(button.isChecked())
+                window.settings.auto_retry_failed = False
+                window._periodic()
+                self.assertFalse(button.isChecked())
+
     def test_old_saved_column_layout_keeps_connections_visible(self):
         """A pre-Connections 9-column header must not map onto the new columns."""
         with (tempfile.TemporaryDirectory() as config_tmp,

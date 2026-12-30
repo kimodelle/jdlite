@@ -542,6 +542,8 @@ class DownloadTree(QTreeWidget):
                 if isinstance(row, dict))
         add("Quality…", "quality", "settings", qualityable)
         add("Rename file…", "rename_file", "edit", renameable)
+        add("Change download location…", "change_location", "folder",
+            any(self.manager.can_change_location(uid) for uid in uids))
         if found and found[1].state == State.CHALLENGE:
             add("Captcha hand-off…", "open_captcha", "captcha")
         if single:

@@ -440,13 +440,14 @@ _CONFIG_FIELDS: dict[str, dict[str, Any]] = {
     "download_dir": _param("string", "Absolute download folder (may start with ~)."),
     "folder_per_package": _param("boolean", "Put each package in its own subfolder."),
     "max_concurrent": _param("integer", "Simultaneous downloads (1-16).", minimum=1, maximum=16),
-    "chunks_per_file": _param("integer", "Connections per HTTP file (1-16).", minimum=1, maximum=16),
+    "chunks_per_file": _param("integer", "Threads per download (1-99).", minimum=1, maximum=99),
     "max_per_host": _param("integer", "Simultaneous downloads per host (1-16).", minimum=1, maximum=16),
     "retries": _param("integer", "Retries per connection (0-20).", minimum=0, maximum=20),
     "timeout": _param("integer", "Network timeout in seconds (5-300).", minimum=5, maximum=300),
     "speed_limit_enabled": _param("boolean", "Enable the global HTTP speed limit."),
     "speed_limit_kib": _param("integer", "Speed limit in KiB/s (0-1048576).", minimum=0, maximum=1048576),
     "auto_start": _param("boolean", "Start moved links when move_to_downloads has no start value."),
+    "auto_retry_failed": _param("boolean", "Automatically retry failed or errored downloads."),
     "auto_extract": _param("boolean", "Extract finished archives automatically."),
     "extract_delete_archive": _param("boolean", "Delete the archive after extraction."),
     "extract_subfolder": _param("boolean", "Extract into a folder named after the archive."),
@@ -456,13 +457,14 @@ _CONFIG_FIELDS: dict[str, dict[str, Any]] = {
     "ytdlp_path": _param("string", "Path to a yt-dlp executable; empty uses PATH."),
 }
 _CONFIG_BOOL_FIELDS = {
-    "folder_per_package", "speed_limit_enabled", "auto_start", "auto_extract",
+    "folder_per_package", "speed_limit_enabled", "auto_start", "auto_retry_failed",
+    "auto_extract",
     "extract_delete_archive", "extract_subfolder", "probe_links", "notify",
     "show_gui_when_headless",
 }
 _CONFIG_INT_FIELDS = {
     "max_concurrent": (1, 16),
-    "chunks_per_file": (1, 16),
+    "chunks_per_file": (1, 99),
     "max_per_host": (1, 16),
     "retries": (0, 20),
     "timeout": (5, 300),
@@ -1435,6 +1437,7 @@ class AgentAPI:
             "speed_limit_enabled": bool(settings.speed_limit_enabled),
             "speed_limit_kib": settings.speed_limit_kib,
             "auto_start": bool(settings.auto_start),
+            "auto_retry_failed": bool(settings.auto_retry_failed),
             "auto_extract": bool(settings.auto_extract),
             "extract_delete_archive": bool(settings.extract_delete_archive),
             "extract_subfolder": bool(settings.extract_subfolder),
@@ -1512,6 +1515,8 @@ class AgentAPI:
             self.manager.sync_download_dir()
         if {"speed_limit_enabled", "speed_limit_kib"} & set(updates):
             self.manager.apply_speed_limit()
+        if "auto_retry_failed" in updates:
+            self.manager.set_auto_retry_enabled(self.settings.auto_retry_failed)
         if self.on_config_changed is not None:
             try:
                 self.on_config_changed()

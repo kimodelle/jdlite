@@ -280,6 +280,8 @@ QPushButton[accent="true"] {{ background: {colors['accent']}; color: {colors['ac
 QPushButton[accent="true"]:hover {{ background: {colors['accent']}; }}
 QPushButton[flat="true"] {{ background: transparent; border-color: transparent; }}
 QPushButton[flat="true"]:hover {{ background: {colors['hover']}; }}
+QPushButton[flat="true"]:checked {{ background: {colors['selection']};
+    color: {colors['text']}; }}
 
 QCheckBox, QRadioButton {{ spacing: 7px; }}
 QCheckBox::indicator, QRadioButton::indicator {{ width: 15px; height: 15px;
