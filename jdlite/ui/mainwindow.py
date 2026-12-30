@@ -314,6 +314,22 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
 
+        concurrent_label = QLabel()
+        concurrent_label.setPixmap(icon("download", self._colors["dim"], 32).pixmap(18, 18))
+        concurrent_label.setToolTip("Simultaneous downloads")
+        toolbar.addWidget(concurrent_label)
+        self.concurrent_box = QSpinBox()
+        self.concurrent_box.setRange(1, 16)
+        self.concurrent_box.setValue(int(self.settings.max_concurrent))
+        self.concurrent_box.setSuffix(" at once")
+        self.concurrent_box.setKeyboardTracking(False)
+        self.concurrent_box.setFixedWidth(
+            self.concurrent_box.fontMetrics().horizontalAdvance("16 at once") + 42)
+        self.concurrent_box.setToolTip("Simultaneous downloads (1-16)")
+        self.concurrent_box.setAccessibleName("Simultaneous downloads")
+        self.concurrent_box.valueChanged.connect(self._max_concurrent_changed)
+        toolbar.addWidget(self.concurrent_box)
+
         limit_label = QLabel()
         limit_label.setPixmap(icon("speed", self._colors["dim"], 32).pixmap(18, 18))
         limit_label.setToolTip("Global download speed limit")
@@ -581,6 +597,7 @@ class MainWindow(QMainWindow):
             self._tray.notify(title, message)
 
     def _periodic(self) -> None:
+        self._sync_toolbar_controls()
         self.tree.refresh_packages()
         self._refresh_tabs()
         self._clipboard_source.poll()
@@ -686,6 +703,11 @@ class MainWindow(QMainWindow):
         self.manager.apply_speed_limit()
         save_settings(self.settings)
         self._log("info", "Speed limit: " + (f"{value} KiB/s" if value else "unlimited"))
+
+    def _max_concurrent_changed(self, value: int) -> None:
+        self.settings.max_concurrent = int(value)
+        save_settings(self.settings)
+        self._log("info", f"Simultaneous downloads: {value}")
 
     def _toggle_clipboard(self) -> None:
         self._set_clipboard_monitor(self.actions["clipboard"].isChecked())
@@ -1420,17 +1442,28 @@ class MainWindow(QMainWindow):
                 log.warning("settings-saved callback failed", exc_info=True)
         self._log("info", "Settings saved")
 
-    def _apply_settings_to_ui(self) -> None:
-        self.speed_box.blockSignals(True)
-        self.speed_box.setValue(self.settings.speed_limit_kib
-                                if self.settings.speed_limit_enabled else 0)
-        self.speed_box.blockSignals(False)
-        editor = self.speed_box.lineEdit()
-        if editor is not None:
-            editor.deselect()  # do not start up with the value highlighted
+    def _sync_toolbar_controls(self) -> None:
+        """Keep the toolbar selectors equal to the current settings."""
+        concurrent = int(self.settings.max_concurrent)
+        if self.concurrent_box.value() != concurrent:
+            self.concurrent_box.blockSignals(True)
+            self.concurrent_box.setValue(concurrent)
+            self.concurrent_box.blockSignals(False)
+        speed = (self.settings.speed_limit_kib
+                 if self.settings.speed_limit_enabled else 0)
+        if self.speed_box.value() != speed:
+            self.speed_box.blockSignals(True)
+            self.speed_box.setValue(speed)
+            self.speed_box.blockSignals(False)
         self.speed_box.setToolTip(
             "Global speed limit" if self.settings.speed_limit_enabled
             else "No global speed limit (set a value to enable one)")
+
+    def _apply_settings_to_ui(self) -> None:
+        self._sync_toolbar_controls()
+        editor = self.speed_box.lineEdit()
+        if editor is not None:
+            editor.deselect()  # do not start up with the value highlighted
         self.actions["clipboard"].blockSignals(True)
         self.actions["clipboard"].setChecked(self.settings.clipboard_monitor)
         self.actions["clipboard"].blockSignals(False)

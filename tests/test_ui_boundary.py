@@ -27,7 +27,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent  # noqa: E402
 from PyQt6.QtGui import QContextMenuEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QMenu, QTreeWidget  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel, QMenu, QTreeWidget  # noqa: E402
 
 from jdlite.accounts import AccountStore  # noqa: E402
 from jdlite.archive import rar_tool_installed  # noqa: E402
@@ -611,6 +611,59 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                                   "running": True})
                 self.assertIn("1 connection", window.status_main.text())
                 self.assertNotIn("1 connections", window.status_main.text())
+
+    def test_simultaneous_downloads_selector_updates_the_limit(self):
+        with (tempfile.TemporaryDirectory() as config_tmp,
+              tempfile.TemporaryDirectory() as tmp):
+            config = Path(config_tmp) / "config"
+            with self._window(tmp, config, archive=False) as (window, manager):
+                box = window.concurrent_box
+                self.assertTrue(box.isVisible(),
+                                "the simultaneous downloads selector is hidden")
+                self.assertTrue(window.speed_box.isVisible())
+                self.assertIs(box.parentWidget(), window.toolbar)
+                self.assertIs(window.speed_box.parentWidget(), window.toolbar)
+
+                # Only the speed icon label sits between the two selectors.
+                order = [window.toolbar.widgetForAction(action)
+                         for action in window.toolbar.actions()]
+                order = [widget for widget in order if widget is not None]
+                speed_index = order.index(window.speed_box)
+                self.assertEqual(order.index(box), speed_index - 2,
+                                 "the selector is not next to the speed selector")
+                self.assertIsInstance(order[speed_index - 1], QLabel)
+
+                self.assertEqual(box.minimum(), 1)
+                self.assertEqual(box.maximum(), 16)
+                self.assertEqual(box.value(), 1,
+                                 "the selector ignored settings.max_concurrent")
+                self.assertEqual(box.accessibleName(), "Simultaneous downloads")
+                self.assertIn("Simultaneous downloads", box.toolTip())
+                self.assertEqual(box.suffix(), " at once")
+                self.assertGreaterEqual(
+                    box.lineEdit().width(),
+                    box.lineEdit().fontMetrics().horizontalAdvance("16 at once"),
+                    "the widest selector text is clipped")
+
+                with mock.patch("jdlite.config.config_dir", return_value=config):
+                    box.setValue(4)
+                self.assertEqual(window.settings.max_concurrent, 4)
+                self.assertEqual(manager.settings.max_concurrent, 4)
+                saved = json.loads((config / "settings.json").read_text(
+                    encoding="utf-8"))
+                self.assertEqual(saved["max_concurrent"], 4,
+                                 "the selector did not persist the new limit")
+
+                # Applying settings updates the visible selector.
+                window.settings.max_concurrent = 2
+                window._apply_settings_to_ui()
+                self.assertEqual(box.value(), 2,
+                                 "the selector stayed stale after Settings changed")
+                # An external settings change is picked up on the next tick.
+                window.settings.max_concurrent = 5
+                window._periodic()
+                self.assertEqual(box.value(), 5,
+                                 "the selector stayed stale after settings changed")
 
     def test_old_saved_column_layout_keeps_connections_visible(self):
         """A pre-Connections 9-column header must not map onto the new columns."""

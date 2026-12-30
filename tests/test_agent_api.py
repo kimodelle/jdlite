@@ -763,6 +763,9 @@ class AgentAPITest(unittest.TestCase):
             window.hide()
             self.assertFalse(window.isVisible())
             api.dispatch("config_set", {"max_concurrent": 4})
+            window._periodic()
+            self.assertEqual(window.concurrent_box.value(), 4,
+                             "the toolbar selector ignored the agent config")
             self.assertFalse(window.isVisible())
             self.assertFalse(api.dispatch("status")["gui_open"])
 
