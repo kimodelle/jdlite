@@ -97,9 +97,10 @@ jdlite agent call shutdown
 ## Configuration, challenges and logs
 
 - `config_get` returns non-secret settings. `config_set` changes allowlisted
-  settings such as `download_dir`, `max_concurrent`, `timeout`,
-  `probe_links`, `auto_start` and `show_gui_when_headless`. Check the catalog
-  for exact parameters. Proxy passwords and account secrets stay out of the API.
+  settings such as `download_dir`, `max_concurrent`, `chunks_per_file`
+  (threads per download, 1–99), `auto_retry_failed`, `timeout`, `probe_links`,
+  `auto_start` and `show_gui_when_headless`. Check the catalog for exact
+  parameters. Proxy passwords and account secrets stay out of the API.
 - `challenges` lists waiting captcha, session or file-password requests.
   For an ex-load hCaptcha page in the GUI (or an agent with
   `show_gui_when_headless` on), JDLite opens the page in an embedded Qt

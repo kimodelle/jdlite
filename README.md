@@ -8,7 +8,7 @@ multi-connection, resumable transfers.
 It is a real Qt application (PyQt6), so it uses the desktop palette — Breeze
 Dark on Plasma — needs no JVM, and starts in well under a second.
 
-Current release: **1.5.0**. Run `jdlite --version` (or `./install.sh --version`)
+Current release: **1.6.0**. Run `jdlite --version` (or `./install.sh --version`)
 to print the installed version.
 
 For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
@@ -18,7 +18,26 @@ For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
 
 ![JDLite LinkGrabber](docs/linkgrabber.png)
 
-## Release notes — 1.5.0
+## Release notes — 1.6.0
+
+- **Simultaneous downloads selector.** The main toolbar has a 1–16 simultaneous
+  downloads selector next to the speed limit selector. It saves the setting
+  and stays in sync with the Settings dialog and the headless agent API.
+- **Threads per download selector.** The toolbar and Settings offer 1–99
+  threads per HTTP download. The headless agent API accepts the same range.
+- **Auto-retry failed.** The Downloads page has an **Auto-retry failed**
+  toggle. While it is on, failed and errored links queue again with a growing
+  delay up to 5 minutes and keep their partial data. Turning it off cancels
+  links that wait to retry.
+- **Change download location and pinned folders.** Right-click an unfinished
+  download and choose **Change download location…** to move its destination,
+  `.part` file and temp files. An active download pauses, moves after its job
+  stops and resumes in the new folder. Each link keeps its chosen folder when
+  the global download folder changes later. Collision-safe naming avoids
+  clashes with orphan temp files, names reserved by other links, broken
+  symlinks and symlink aliases of the same folder.
+
+### 1.5.0
 
 - **Live connection counts.** The Downloads list has a sortable **Connections**
   column for running links and packages. The details strip and status bar show
@@ -517,7 +536,7 @@ the whole set is removed, not just its first volume.
 Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
 
 ```bash
-./install.sh              # install the current release, 1.5.0
+./install.sh              # install the current release, 1.6.0
 ./install.sh --version    # print the version that would be installed
 ./install.sh --uninstall  # remove the launcher, menu entry and app files
 ```
