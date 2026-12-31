@@ -612,11 +612,30 @@ Main methods (see `jdlite agent methods` for every parameter and alias):
   hidden links need `include_filtered: true` (an explicit hidden UID fails with
   `filtered`). `start` defaults to `settings.auto_start`; `false` stages the
   links as paused. `remove_grabbed` and `clear_grabber` manage the grabber.
-- `downloads_list` (`list_downloads`) filters by `state`, `uids` or `limit`.
+- `downloads_list` (`list_downloads`) filters by `state`, `uids` or `limit`;
+  each link shows its `path` and pinned `folder`.
   `start`, `pause`, `stop` and `force_start` act on all links or on `uids`;
   `stop` without `uids` acts as Stop All and holds every Active or Queued
   link. A stopped link stays **Queued** with no error and is not retried
-  until a later `start`. `remove_downloads` (`remove`, optional
+  until a later `start`. `change_download_location` (`change_location`) moves
+  unfinished links to an absolute `folder` with their partial files. A
+  running link pauses for the move; once its job stops, the partial files
+  move and a paused link resumes in the new folder. The chosen folder stays
+  pinned to each link, and colliding names get a numbered name. `moved`
+  counts links moved now, `pending` counts links with a running job whose move
+  is scheduled after that job stops, and `unchanged` counts links already in
+  that folder. `failed` lists UIDs whose move failed during the call; each
+  failure is written to the failure log with code `location_move_failed`. If
+  a link counted in `pending` finishes, skips, extracts or becomes unverified
+  before its move runs, the move is abandoned and recorded in the failure log
+  with code `location_move_failed`; a pending move that fails later is
+  recorded with the same code. Neither later outcome appears in the call's
+  returned `failed` list. A pending link already in the target folder needs no
+  move or failure record; a removed link is dropped without one. `skipped`
+  lists links that cannot change location when the call runs (finished,
+  unverified, skipped or extracting). A missing destination folder is created
+  lazily when files move or a download starts.
+  `remove_downloads` (`remove`, optional
   `delete_files`), `remove_finished` and `clean_errors` clean the queue.
 - `challenges` lists captcha, browser-session and file-password waits.
   `resume_challenge` takes cookie text and/or a widget token in `input` (or
@@ -651,7 +670,8 @@ are replaced with `[redacted]`. Text is truncated and nesting is bounded.
 lines.
 
 The app logs terminal download failures (`download_failed`), extraction
-failures (`extraction_failed`) and download-folder errors (`folder_error`).
+failures (`extraction_failed`), download-folder errors (`folder_error`) and
+location move failures (`location_move_failed`).
 A hoster plugin failure during link checking (`hoster_check_failed`) or a
 terminal download (`download_failed`) carries `origin: "plugin"` and the plugin
 key, for example `exload`.
@@ -917,11 +937,11 @@ become unverified on the next start instead of staying silently accepted.
 
 ```bash
 PYTHONPATH=. python3 -m unittest tests.test_archive_extraction -q   # 55 extraction tests
-PYTHONPATH=. python3 -m unittest tests.test_agent_log tests.test_agent_api -q  # 35 agent tests
+PYTHONPATH=. python3 -m unittest tests.test_agent_log tests.test_agent_api -q  # 44 agent tests
 TMP=$(mktemp -d)
 XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" \
 XDG_DATA_HOME="$TMP/data" PYTHONPATH=. \
-    python3 -m unittest discover -s tests -t tests                 # 644 tests
+    python3 -m unittest discover -s tests -t tests                 # 651 tests
 PYTHONPATH=. python3 tests/ui_smoke.py /tmp/shots             # real window + downloads
 PYTHONPATH=. python3 tests/ui_desktop.py tray                 # real tray host
 JDLITE_PERSIST_ROOT=/tmp/jdlite-persist-live PYTHONPATH=. \

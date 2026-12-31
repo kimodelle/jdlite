@@ -32,6 +32,7 @@ from .config import (
     load_settings,
     save_settings,
 )
+from .destinations import folder_error
 from .grabber import LinkGrabber
 from .linkfilter import GrabFilter
 from .manager import DownloadManager
@@ -424,6 +425,24 @@ def _string_list(params: dict[str, Any], key: str, *, required: bool = False,
     return result
 
 
+def _absolute_folder(params: dict[str, Any], key: str, *,
+                     check_directory: bool = False) -> str:
+    value = _string(params, key, required=True, allow_empty=False,
+                    max_len=4096).strip()
+    error = folder_error(value)
+    if error:
+        raise AgentError("invalid_params", f"{key}: {error}")
+    expanded = Path(value).expanduser()
+    if not expanded.is_absolute():
+        raise AgentError("invalid_params",
+                         f"{key} must be an absolute path.")
+    target = Path(os.path.abspath(expanded))
+    if (check_directory and (target.exists() or target.is_symlink())
+            and not target.is_dir()):
+        raise AgentError("invalid_params", f"{key} must be a directory.")
+    return str(target)
+
+
 # ------------------------------------------------------------------ method catalog
 def _param(type_name: str, description: str, *, required: bool = False,
            default: Any = None, **extra: Any) -> dict[str, Any]:
@@ -555,6 +574,14 @@ METHODS: dict[str, dict[str, Any]] = {
         "summary": "Force queued, paused, failed, offline or unverified links to start now. Omit uids to apply to all links.",
         "params": {
             "uids": _param("array[string]", "Download link UIDs; omit for all links."),
+        },
+    },
+    "change_download_location": {
+        "summary": "Move unfinished downloads to another folder with their partial and temp files. A running download pauses for the move; once its job stops, files move and a paused download resumes. moved counts links moved now, pending counts links with a running job whose move is scheduled after that job stops, and unchanged counts links already in that folder; finished, unverified, skipped and extracting links are skipped when the call runs. A pending link that finishes, skips, extracts or becomes unverified before moving, or whose move fails later, is recorded in the failure log with code location_move_failed and is not in the returned failed list. The chosen folder stays pinned; colliding names get a numbered name.",
+        "aliases": ["change_location"],
+        "params": {
+            "uids": _param("array[string]", "Download link UIDs to move.", required=True),
+            "folder": _param("string", "Absolute destination folder (may start with ~); a missing folder is created when files move or a download starts.", required=True),
         },
     },
     "remove_downloads": {
@@ -753,6 +780,7 @@ class AgentAPI:
             "pause": lambda params: self._control("pause", params),
             "stop": lambda params: self._control("stop", params),
             "force_start": lambda params: self._control("force_start", params),
+            "change_download_location": self._change_download_location,
             "remove_downloads": self._remove_downloads,
             "remove_finished": self._remove_finished,
             "clean_errors": self._clean_errors,
@@ -1188,6 +1216,7 @@ class AgentAPI:
                     "host": link.host,
                     "engine": link.engine,
                     "path": link.path,
+                    "folder": link.folder,
                     "error": link.error,
                     "comment": link.comment,
                     "priority": link.priority,
@@ -1261,6 +1290,35 @@ class AgentAPI:
             "action": action,
             "all": global_scope,
             "affected": affected,
+            "status": self._status({}),
+        }
+
+    def _change_download_location(self, params: dict[str, Any]
+                                  ) -> dict[str, Any]:
+        _check_keys(params, {"uids", "folder"})
+        uids = _string_list(params, "uids", required=True,
+                            max_items=5000, max_len=128)
+        if not uids:
+            raise AgentError("invalid_params", "uids must not be empty.")
+        self._require_download_uids(uids)
+        folder = _absolute_folder(params, "folder", check_directory=True)
+        outcomes: dict[str, str] = {}
+        self.manager.change_link_location(uids, folder, outcomes=outcomes)
+        grouped: dict[str, list[str]] = {
+            "moved": [], "pending": [], "unchanged": [],
+            "failed": [], "skipped": [],
+        }
+        for uid in uids:
+            outcome = outcomes.get(uid, "skipped")
+            grouped.get(outcome, grouped["skipped"]).append(uid)
+        return {
+            "moved": len(grouped["moved"]),
+            "pending": len(grouped["pending"]),
+            "unchanged": len(grouped["unchanged"]),
+            "requested": len(uids),
+            "folder": folder,
+            "failed": grouped["failed"],
+            "skipped": grouped["skipped"],
             "status": self._status({}),
         }
 

@@ -1621,12 +1621,25 @@ class DownloadManager(QObject):
             link.folder = folder
             self._dirty = True
 
+    def _report_location_move_failure(self, link: Link, target_dir: Path,
+                                      message: str, *,
+                                      state: str = "") -> None:
+        """Record a failed location move in the structured agent log."""
+        details = {"name": link.name, "path": link.path,
+                   "folder": str(target_dir)}
+        if state:
+            details["state"] = state
+        self._report_failure(
+            message, code="location_move_failed", link_uid=link.uid,
+            details=details,
+        )
+
     def _relocate_link(self, uid: str, target_dir: Path, *,
                        resume: bool = False) -> str:
         """Move one unfinished link to *target_dir* and resume it if asked.
 
-        Returns ``"moved"``, ``"same"`` or ``"failed"``. A failed move keeps
-        the old path and resumes the download there when it was active.
+        Returns ``"moved"``, ``"unchanged"`` or ``"failed"``. A failed move
+        keeps the old path and resumes the download there when it was active.
         """
         found = self._index.get(uid)
         if found is None:
@@ -1635,17 +1648,17 @@ class DownloadManager(QObject):
         self._discard_deferred_retarget(uid)
         ok, moved = self._move_link_to_folder(package, link, target_dir)
         if not ok:
+            message = f"{link.name}: could not move partial files to {target_dir}"
             if not self._closing:
-                self.logMessage.emit(
-                    "warning",
-                    f"{link.name}: could not move partial files to {target_dir}")
+                self.logMessage.emit("warning", message)
+            self._report_location_move_failure(link, target_dir, message)
             outcome = "failed"
         else:
             self._set_link_folder(link, str(target_dir))
             if moved:
                 self._remember_root(target_dir)
                 self._dirty = True
-            outcome = "moved" if moved else "same"
+            outcome = "moved" if moved else "unchanged"
         if resume:
             self._resume_after_move(link)
         return outcome
@@ -1669,11 +1682,16 @@ class DownloadManager(QObject):
                               State.UNVERIFIED):
                 self._pending_moves.pop(uid, None)
                 same_folder = self._same_folder(link.path, target_dir)
-                if not same_folder and not self._closing:
-                    self.logMessage.emit(
-                        "warning",
-                        f"{link.name}: the download finished before it could "
-                        f"change location")
+                if not same_folder:
+                    state_name = str(link.state)
+                    message = (
+                        f"{link.name}: download is {state_name} before it "
+                        f"could change location to {target_dir}"
+                    )
+                    if not self._closing:
+                        self.logMessage.emit("warning", message)
+                    self._report_location_move_failure(
+                        link, target_dir, message, state=state_name)
                 continue
             if link.state not in self.CHANGE_LOCATION_STATES:
                 self._pending_moves.pop(uid, None)
@@ -1683,7 +1701,7 @@ class DownloadManager(QObject):
             if outcome == "moved":
                 moved += 1
                 targets[target_dir] = targets.get(target_dir, 0) + 1
-            if outcome in ("moved", "same") or (resume and outcome == "failed"):
+            if outcome in ("moved", "unchanged") or (resume and outcome == "failed"):
                 changed = True
         if changed and not self._closing:
             self.save()
@@ -1693,17 +1711,23 @@ class DownloadManager(QObject):
                     "info",
                     f"Moved {count} unfinished download(s) to {target_dir}")
 
-    def change_link_location(self, uids: list[str], folder: str) -> int:
+    def change_link_location(self, uids: list[str], folder: str, *,
+                             outcomes: dict[str, str] | None = None) -> int:
         """Move unfinished links and their temp files to *folder*.
 
         The final destination changes too, so a later resume writes beside the
         moved partial files. An active download pauses safely; its move runs
         after the job stops, then the download resumes in the new folder.
-        Finished and unverified links stay put.
+        Finished and unverified links stay put. When *outcomes* is given, each
+        UID maps to ``moved``, ``pending``, ``unchanged``, ``failed`` or
+        ``skipped``.
         """
         value = self._normalise_folder(folder)
         if not value:
             self.logMessage.emit("warning", "Choose a valid download location")
+            if outcomes is not None:
+                for uid in dict.fromkeys(uids):
+                    outcomes[uid] = "failed"
             return 0
         chosen = Path(value).expanduser()
         base = Path(self.settings.download_dir).expanduser()
@@ -1717,9 +1741,13 @@ class DownloadManager(QObject):
         for uid in dict.fromkeys(uids):
             found = self._index.get(uid)
             if found is None:
+                if outcomes is not None:
+                    outcomes[uid] = "skipped"
                 continue
             _package, link = found
             if not self.can_change_location(uid):
+                if outcomes is not None:
+                    outcomes[uid] = "skipped"
                 self.logMessage.emit(
                     "warning",
                     f"{link.name}: only unfinished downloads can change location")
@@ -1740,16 +1768,25 @@ class DownloadManager(QObject):
                         self._pending_moves[uid] = (target_dir, True)
                     else:
                         self._resume_after_move(link)
+                if outcomes is not None:
+                    outcomes[uid] = "unchanged"
                 continue
             if uid in self._jobs:
                 self._request_pause_for_move(uid, target_dir)
                 if link.state in self.CHANGE_LOCATION_STATES:
                     pending.add(uid)
+                    if outcomes is not None:
+                        outcomes[uid] = "pending"
+                elif outcomes is not None:
+                    outcomes[uid] = "skipped"
                 continue
             previous = self._pending_moves.pop(uid, None)
             resume = ((link.state == State.ACTIVE and uid not in self._stopped)
                       or bool(previous and previous[1]))
-            if self._relocate_link(uid, target_dir, resume=resume) == "moved":
+            result = self._relocate_link(uid, target_dir, resume=resume)
+            if outcomes is not None:
+                outcomes[uid] = result
+            if result == "moved":
                 moved += 1
         self._process_pending_moves()
         accepted_pending = sum(1 for uid in pending

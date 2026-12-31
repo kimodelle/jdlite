@@ -122,7 +122,8 @@ class AgentAPITest(unittest.TestCase):
         expected = {
             "ping", "status", "methods", "grab", "wait", "grabber_list",
             "move_to_downloads", "remove_grabbed", "clear_grabber",
-            "downloads_list", "start", "pause", "stop", "force_start",
+            "downloads_list", "change_download_location", "start", "pause",
+            "stop", "force_start",
             "remove_downloads", "remove_finished", "clean_errors", "challenges",
             "resume_challenge", "resume_password", "skip_challenge",
             "config_get", "config_set", "log_report", "log_query", "log_clear",
@@ -137,6 +138,11 @@ class AgentAPITest(unittest.TestCase):
         self.assertEqual(aliases["add_urls"], "grab")
         self.assertEqual(aliases["report_failure"], "log_report")
         self.assertEqual(aliases["list_downloads"], "downloads_list")
+        self.assertEqual(aliases["change_location"],
+                         "change_download_location")
+        self.assertIn("folder", methods["change_download_location"]["params"])
+        self.assertTrue(
+            methods["change_download_location"]["params"]["uids"]["required"])
         self.assertIn("max_concurrent", methods["config_set"]["params"])
         challenge_params = methods["resume_challenge"]["params"]
         self.assertIn("session", challenge_params)
@@ -490,6 +496,408 @@ class AgentAPITest(unittest.TestCase):
             self.assertEqual(started.count(waiting_url), 0)
             self.assertEqual(waiting.state, State.QUEUED)
             self.assertEqual(waiting.error, "")
+
+    def test_change_download_location_moves_partials_pins_and_skips(self):
+        api, _log = self._api()
+        package = api.manager.add_package("MoveLocation")
+        link = api.manager.add_link(
+            package, url="https://example.test/a.bin", name="a.bin",
+            size=100, skip_duplicates=False)
+        link.state = State.PAUSED
+        old_path = Path(link.path)
+        old_part = Path(str(old_path) + ".part")
+        old_part.parent.mkdir(parents=True, exist_ok=True)
+        old_part.write_bytes(b"partial")
+        finished = api.manager.add_link(
+            package, url="https://example.test/done.bin", name="done.bin",
+            size=5, skip_duplicates=False)
+        finished.state = State.FINISHED
+        dest = self.tmp / "moved"
+        dest.mkdir()
+        (dest / "a.bin").write_bytes(b"existing")
+        (dest / "a (1).bin.part").write_bytes(b"other partial")
+
+        result = api.dispatch("change_download_location", {
+            "uids": [link.uid, finished.uid], "folder": str(dest)})
+        target = dest / "a (2).bin"
+        self.assertEqual(result["moved"], 1)
+        self.assertEqual(result["pending"], 0)
+        self.assertEqual(result["unchanged"], 0)
+        self.assertEqual(result["requested"], 2)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(result["skipped"], [finished.uid])
+        self.assertEqual(result["folder"], str(dest))
+        self.assertEqual(Path(link.path), target)
+        self.assertEqual(link.folder, str(dest))
+        self.assertEqual(Path(str(target) + ".part").read_bytes(), b"partial")
+        self.assertFalse(old_part.exists())
+        self.assertEqual((dest / "a.bin").read_bytes(), b"existing")
+        self.assertEqual((dest / "a (1).bin.part").read_bytes(),
+                         b"other partial")
+        item = api.dispatch("downloads_list", {"uids": [link.uid]}
+                            )["packages"][0]["links"][0]
+        self.assertEqual(item["path"], str(target))
+        self.assertEqual(item["folder"], str(dest))
+
+        # The alias works, and a global folder change keeps each pinned folder.
+        other = api.manager.add_link(
+            package, url="https://example.test/b.bin", name="b.bin",
+            skip_duplicates=False)
+        other.state = State.QUEUED
+        alias_dest = self.tmp / "alias-dest"
+        alias_dest.mkdir()
+        alias_moved = api.dispatch("change_location", {
+            "uids": [other.uid], "folder": str(alias_dest)})
+        self.assertEqual(alias_moved["moved"], 1)
+        self.assertEqual(Path(other.path), alias_dest / "b.bin")
+        self.assertEqual(other.folder, str(alias_dest))
+        again = api.dispatch("change_download_location", {
+            "uids": [other.uid], "folder": str(alias_dest)})
+        self.assertEqual(again["moved"], 0)
+        self.assertEqual(again["unchanged"], 1)
+        self.assertEqual(again["failed"], [])
+        self.assertEqual(again["skipped"], [])
+        self.assertEqual(other.folder, str(alias_dest))
+
+        later = self.tmp / "later"
+        api.dispatch("config_set", {"download_dir": str(later)})
+        self.assertEqual(Path(link.path), target)
+        self.assertEqual(link.folder, str(dest))
+        self.assertEqual(Path(other.path), alias_dest / "b.bin")
+        self.assertEqual(other.folder, str(alias_dest))
+        follower = api.manager.add_link(
+            package, url="https://example.test/c.bin", name="c.bin",
+            skip_duplicates=False)
+        self.assertEqual(Path(follower.path),
+                         later / "MoveLocation" / "c.bin")
+
+    def test_change_download_location_validates_params(self):
+        api, log = self._api()
+        package = api.manager.add_package("Validate")
+        link = api.manager.add_link(
+            package, url="https://example.test/a.bin", name="a.bin",
+            size=10, skip_duplicates=False)
+        dest = self.tmp / "dest"
+        dest.mkdir()
+        not_dir = self.tmp / "file.bin"
+        not_dir.write_bytes(b"x")
+        cases = [
+            ({}, "invalid_params"),
+            ({"uids": [], "folder": str(dest)}, "invalid_params"),
+            ({"uids": [link.uid]}, "invalid_params"),
+            ({"uids": [link.uid], "folder": "   "}, "invalid_params"),
+            ({"uids": [link.uid], "folder": "relative"}, "invalid_params"),
+            ({"uids": [link.uid], "folder": str(dest / ".." / "up")},
+             "invalid_params"),
+            ({"uids": [link.uid], "folder": str(not_dir)}, "invalid_params"),
+            ({"uids": ["missing"], "folder": str(dest)}, "not_found"),
+            ({"uids": [link.uid], "folder": str(dest), "extra": 1},
+             "invalid_params"),
+        ]
+        for params, code in cases:
+            with self.subTest(params=params):
+                with self.assertRaises(AgentError) as caught:
+                    api.dispatch("change_download_location", params)
+                self.assertEqual(caught.exception.code, code)
+        logged = log.query(tool="change_download_location",
+                           code="invalid_params", limit=100)
+        self.assertEqual(len(logged), 8)
+        self.assertEqual(Path(link.path),
+                         self.tmp / "downloads" / "Validate" / "a.bin")
+
+    def test_change_download_location_reports_failed_move(self):
+        api, log = self._api()
+        package = api.manager.add_package("MoveFail")
+        link = api.manager.add_link(
+            package, url="https://example.test/fail.bin", name="fail.bin",
+            size=10, skip_duplicates=False)
+        link.state = State.PAUSED
+        old_path = Path(link.path)
+        old_part = Path(str(old_path) + ".part")
+        old_part.parent.mkdir(parents=True, exist_ok=True)
+        old_part.write_bytes(b"partial")
+        dest = self.tmp / "fail-dest"
+        dest.mkdir()
+        with mock.patch.object(api.manager, "_move_partials",
+                               return_value=False):
+            failed = api.dispatch("change_download_location", {
+                "uids": [link.uid], "folder": str(dest)})
+        self.assertEqual(failed["moved"], 0)
+        self.assertEqual(failed["pending"], 0)
+        self.assertEqual(failed["failed"], [link.uid])
+        self.assertEqual(failed["skipped"], [])
+        self.assertEqual(Path(link.path), old_path)
+        self.assertEqual(link.folder, "")
+        self.assertTrue(old_part.exists())
+        self.assertEqual(list(dest.iterdir()), [])
+        failures = log.query(level="error", code="location_move_failed")
+        self.assertEqual(len(failures), 1)
+        failure = failures[0]
+        self.assertEqual(failure["origin"], "app")
+        self.assertEqual(failure["link_uid"], link.uid)
+        self.assertIn("could not move partial files", failure["message"])
+        self.assertEqual(failure["details"]["name"], "fail.bin")
+        self.assertEqual(failure["details"]["path"], str(old_path))
+        self.assertEqual(failure["details"]["folder"], str(dest))
+        retried = api.dispatch("change_download_location", {
+            "uids": [link.uid], "folder": str(dest)})
+        self.assertEqual(retried["moved"], 1)
+        self.assertEqual(retried["failed"], [])
+        self.assertEqual(Path(link.path), dest / "fail.bin")
+        self.assertEqual(link.folder, str(dest))
+        self.assertEqual(len(log.query(code="location_move_failed")), 1)
+
+    def test_change_download_location_pending_move_failure_is_logged(self):
+        api, log = self._api(max_concurrent=1, chunks_per_file=1)
+        payload = bytes(range(256)) * 2048 + b"api-pending-fail"
+        dest = self.tmp / "pending-fail-dest"
+        dest.mkdir()
+        with LocalServer(payload, chunk_delay=0.03) as server:
+            grabbed = api.dispatch("grab", {"urls": [server.url("/slow.bin")]})
+            self.assertEqual(grabbed["queued"], 1)
+            self.assertTrue(api.dispatch(
+                "wait", {"target": "grabber", "timeout": 15})["reached"])
+            moved = api.dispatch("move_to_downloads", {"start": True})
+            uid = moved["uids"][0]
+            link = api.manager.lookup(uid)[1]
+            old_path = Path(link.path)
+            deadline = time.time() + 15
+            while time.time() < deadline and not (
+                    link.state == State.ACTIVE and link.downloaded > 0):
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(link.state, State.ACTIVE, link.downloaded)
+            result = api.dispatch("change_download_location", {
+                "uids": [uid], "folder": str(dest)})
+            self.assertEqual(result["moved"], 0)
+            self.assertEqual(result["pending"], 1)
+            self.assertEqual(result["failed"], [])
+            deadline = time.time() + 15
+            with mock.patch.object(api.manager, "_move_partials",
+                                   return_value=False):
+                while time.time() < deadline and not log.query(
+                        level="error", code="location_move_failed"):
+                    api.manager.tick()
+                    api.pump(0.01)
+            failures = log.query(level="error", code="location_move_failed")
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["link_uid"], uid)
+            self.assertEqual(failures[0]["details"]["folder"], str(dest))
+            done = api.dispatch("wait", {"target": "downloads", "timeout": 30})
+            self.assertTrue(done["reached"], done)
+            self.assertEqual(link.state, State.FINISHED, link.error)
+            self.assertEqual(Path(link.path), old_path)
+            self.assertEqual(link.folder, "")
+            self.assertEqual(old_path.read_bytes(), payload)
+            self.assertFalse((dest / "slow.bin").exists())
+
+    def test_change_download_location_pending_move_finished_first_is_logged(self):
+        from jdlite.engines import Result
+
+        api, log = self._api(max_concurrent=1)
+        started = threading.Event()
+        release = threading.Event()
+
+        class FakeJob:
+            def __init__(self, url, options, **kwargs):
+                self.emit = kwargs.get("emit")
+                self.dest = options.dest
+                self.stop = threading.Event()
+                self.cancelled = threading.Event()
+                self.completed = None
+                self.finalising = True
+
+            def request_stop(self, pause=False):
+                self.stop.set()
+
+            def request_cancel(self):
+                self.cancelled.set()
+                self.stop.set()
+
+            def run(self):
+                started.set()
+                release.wait(5)
+                payload = b"finished before move"
+                Path(self.dest).write_bytes(payload)
+                return Result(str(self.dest), len(payload), {})
+
+        dest = self.tmp / "finished-first-dest"
+        dest.mkdir()
+        with mock.patch("jdlite.manager.HttpJob", FakeJob):
+            package = api.manager.add_package("FinishFirst")
+            link = api.manager.add_link(
+                package, url="https://example.test/finish-first.bin",
+                name="finish-first.bin", size=22, skip_duplicates=False)
+            old_path = Path(link.path)
+            api.dispatch("start", {"uids": [link.uid]})
+            deadline = time.time() + 5
+            while time.time() < deadline and not started.is_set():
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertTrue(started.is_set())
+            self.assertEqual(link.state, State.ACTIVE)
+            result = api.dispatch("change_download_location", {
+                "uids": [link.uid], "folder": str(dest)})
+            self.assertEqual(result["moved"], 0)
+            self.assertEqual(result["pending"], 1)
+            self.assertEqual(result["failed"], [])
+            self.assertEqual(result["skipped"], [])
+            self.assertEqual(link.state, State.ACTIVE)
+            # The finalising job publishes before the scheduled move runs.
+            release.set()
+            deadline = time.time() + 10
+            while time.time() < deadline and link.state != State.FINISHED:
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(link.state, State.FINISHED, link.error)
+            deadline = time.time() + 5
+            while time.time() < deadline and not log.query(
+                    level="error", code="location_move_failed"):
+                api.manager.tick()
+                api.pump(0.01)
+            failures = log.query(level="error", code="location_move_failed")
+            self.assertEqual(len(failures), 1)
+            failure = failures[0]
+            self.assertEqual(failure["origin"], "app")
+            self.assertEqual(failure["link_uid"], link.uid)
+            self.assertIn("finished", failure["message"])
+            self.assertEqual(failure["details"]["name"], "finish-first.bin")
+            self.assertEqual(failure["details"]["path"], str(old_path))
+            self.assertEqual(failure["details"]["folder"], str(dest))
+            self.assertEqual(failure["details"]["state"], "finished")
+            self.assertEqual(Path(link.path), old_path)
+            self.assertEqual(link.folder, "")
+            self.assertEqual(old_path.read_bytes(), b"finished before move")
+            self.assertFalse((dest / "finish-first.bin").exists())
+
+    def test_change_download_location_pending_move_other_states_are_logged(self):
+        from jdlite.engines import JobStopped
+
+        api, log = self._api(max_concurrent=1)
+        dest = self.tmp / "pending-state-dest"
+        dest.mkdir()
+        states = (State.SKIPPED, State.EXTRACTING, State.UNVERIFIED)
+        for index, state in enumerate(states):
+            with self.subTest(state=state):
+                started = threading.Event()
+                release = threading.Event()
+
+                class FakeJob:
+                    def __init__(self, url, options, **kwargs):
+                        self.emit = kwargs.get("emit")
+                        self.dest = options.dest
+                        self.stop = threading.Event()
+                        self.cancelled = threading.Event()
+                        self.completed = None
+                        self.finalising = False
+
+                    def request_stop(self, pause=False):
+                        self.stop.set()
+
+                    def request_cancel(self):
+                        self.cancelled.set()
+                        self.stop.set()
+
+                    def run(self):
+                        started.set()
+                        release.wait(5)
+                        raise JobStopped(paused=True)
+
+                try:
+                    with mock.patch("jdlite.manager.HttpJob", FakeJob):
+                        package = api.manager.add_package(f"PendingState{index}")
+                        name = f"pending-{state}.bin"
+                        link = api.manager.add_link(
+                            package, url=f"https://example.test/{name}",
+                            name=name, size=22, skip_duplicates=False)
+                        old_path = Path(link.path)
+                        api.dispatch("start", {"uids": [link.uid]})
+                        deadline = time.time() + 5
+                        while time.time() < deadline and not started.is_set():
+                            api.manager.tick()
+                            api.pump(0.01)
+                        self.assertTrue(started.is_set())
+                        self.assertEqual(link.state, State.ACTIVE)
+                        result = api.dispatch("change_download_location", {
+                            "uids": [link.uid], "folder": str(dest)})
+                        self.assertEqual(result["moved"], 0)
+                        self.assertEqual(result["pending"], 1)
+                        self.assertEqual(result["failed"], [])
+                        self.assertEqual(result["skipped"], [])
+                        self.assertEqual(link.state, State.PAUSED)
+                        self.assertIn(link.uid, api.manager._pending_moves)
+                        # The link enters another state before its old job ends,
+                        # so the scheduled move must not run.
+                        api.manager._set_state(link.uid, state)
+                        release.set()
+                        deadline = time.time() + 5
+                        while (time.time() < deadline
+                               and link.uid in api.manager._pending_moves):
+                            api.manager.tick()
+                            api.pump(0.01)
+                        self.assertNotIn(link.uid, api.manager._pending_moves)
+                        failures = [
+                            failure for failure in log.query(
+                                level="error", code="location_move_failed")
+                            if failure.get("link_uid") == link.uid
+                        ]
+                        self.assertEqual(len(failures), 1)
+                        failure = failures[0]
+                        self.assertEqual(failure["origin"], "app")
+                        self.assertEqual(failure["tool"], "")
+                        self.assertEqual(failure["plugin"], "")
+                        self.assertEqual(failure["link_uid"], link.uid)
+                        state_name = str(state)
+                        self.assertIn(state_name, failure["message"])
+                        self.assertEqual(failure["details"]["name"], name)
+                        self.assertEqual(failure["details"]["path"], str(old_path))
+                        self.assertEqual(failure["details"]["folder"], str(dest))
+                        self.assertEqual(failure["details"]["state"], state_name)
+                        self.assertEqual(link.state, state)
+                        self.assertEqual(Path(link.path), old_path)
+                        self.assertEqual(link.folder, "")
+                        self.assertFalse((dest / name).exists())
+                finally:
+                    release.set()
+
+    def test_change_download_location_moves_active_download_and_resumes(self):
+        api, _log = self._api(max_concurrent=1, chunks_per_file=1)
+        payload = bytes(range(256)) * 2048 + b"api-location"
+        dest = self.tmp / "active-moved"
+        dest.mkdir()
+        with LocalServer(payload, chunk_delay=0.03) as server:
+            grabbed = api.dispatch("grab", {"urls": [server.url("/slow.bin")]})
+            self.assertEqual(grabbed["queued"], 1)
+            self.assertTrue(api.dispatch(
+                "wait", {"target": "grabber", "timeout": 15})["reached"])
+            moved = api.dispatch("move_to_downloads", {"start": True})
+            uid = moved["uids"][0]
+            link = api.manager.lookup(uid)[1]
+            old_path = Path(link.path)
+            old_part = Path(str(old_path) + ".part")
+            deadline = time.time() + 15
+            while time.time() < deadline and not (
+                    link.state == State.ACTIVE and old_part.exists()
+                    and link.downloaded >= len(payload) // 2):
+                api.manager.tick()
+                api.pump(0.01)
+            self.assertEqual(link.state, State.ACTIVE, link.downloaded)
+            result = api.dispatch("change_download_location", {
+                "uids": [uid], "folder": str(dest)})
+            self.assertEqual(result["moved"], 0)
+            self.assertEqual(result["pending"], 1)
+            self.assertEqual(result["failed"], [])
+            self.assertEqual(result["skipped"], [])
+            self.assertEqual(link.state, State.PAUSED)
+            done = api.dispatch("wait", {"target": "downloads", "timeout": 30})
+            self.assertTrue(done["reached"], done)
+            self.assertEqual(link.state, State.FINISHED, link.error)
+            target = dest / "slow.bin"
+            self.assertEqual(Path(link.path), target)
+            self.assertEqual(link.folder, str(dest))
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertFalse(old_part.exists())
+            self.assertLess(server.served(), len(payload) * 7 // 5)
 
     def test_plugin_failures_are_logged_by_checker_and_manager(self):
         api, log = self._api()

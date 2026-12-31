@@ -85,12 +85,30 @@ jdlite agent call shutdown
 - `move_to_downloads` (`move`) moves links; pass `uids` to choose links, or pass
   `include_filtered: true` to include links hidden by a permanent filter.
   `start` defaults to `settings.auto_start`; `false` stages links as paused.
-- `downloads_list` (`list_downloads`) filters by `state`, `uids` and `limit`.
+- `downloads_list` (`list_downloads`) filters by `state`, `uids` and `limit`;
+  each link includes its `path` and pinned `folder`.
   Control links with `start`, `pause`, `stop` and `force_start` (all links, or
   `{"uids":[...]}`). `stop` without `uids` acts as Stop All and holds every
   Active or Queued link; paused, failed, offline, unverified and challenged
   links stay unchanged. A stopped link stays Queued without an error and is
-  not retried until a later `start`; this holds after a restart. Use
+  not retried until a later `start`; this holds after a restart.
+  `change_download_location` (`change_location`) moves unfinished downloads to
+  an absolute `folder` with the same collision-safe naming and pinned-folder
+  behavior as the GUI action: pass `{"uids":[...], "folder":"/path"}`. A
+  running download pauses for the move; once its job stops, the partial files
+  move and a paused download resumes in the new folder. `moved` counts links
+  moved now, `pending` counts links with a running job whose move is scheduled
+  after that job stops, and `unchanged` counts links already in that folder.
+  `failed` lists UIDs whose move failed during the call; each failure is
+  recorded in the failure log with code `location_move_failed`. If a link
+  counted in `pending` finishes, skips, extracts or becomes unverified before
+  its move runs, the move is abandoned and recorded there with the same code;
+  a pending move that fails later is also recorded there. Neither later
+  outcome appears in the returned `failed` list. A pending link already in the
+  target folder needs no move or failure record; a removed link is dropped
+  without one. `skipped` lists links that cannot change location when the call
+  runs (finished, unverified, skipped or extracting). A missing destination
+  folder is created lazily when files move or a download starts. Use
   `remove_finished`, `remove_downloads` (optional `delete_files`) and
   `clean_errors` to clean the queue.
 
