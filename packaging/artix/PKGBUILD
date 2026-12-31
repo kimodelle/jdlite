@@ -1,8 +1,8 @@
-# Artix/Arch package recipe for JDLite 1.6.0.
-# Build with packaging/build-packages.sh, or place jdlite-1.6.0.tar.gz next to
-# this file, export SOURCE_DATE_EPOCH=1798665335 and PACKAGER, then run makepkg.
+# Artix/Arch package recipe for JDLite 1.7.0.
+# Build with packaging/build-packages.sh, or place jdlite-1.7.0.tar.gz next to
+# this file, export SOURCE_DATE_EPOCH=1798686014 and PACKAGER, then run makepkg.
 pkgname=jdlite
-pkgver=1.6.0
+pkgver=1.7.0
 pkgrel=1
 pkgdesc="Native Qt download manager for Linux inspired by JDownloader"
 arch=('any')
@@ -19,7 +19,7 @@ optdepends=(
   'libarchive: built-in archive fallback'
 )
 source=("jdlite-$pkgver.tar.gz")
-sha256sums=('f8445be4a250ea182813e23efa2542e6838f6d26c7be4bcdc201878ff8828648')
+sha256sums=('d34bc09ebefd6a883cc4c14d662c543d9bc7a2064616c42f6b64198c158fb78c')
 
 package() {
   install -d "$pkgdir/usr/lib/jdlite" "$pkgdir/usr/bin"

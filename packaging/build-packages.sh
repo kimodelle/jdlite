@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build JDLite 1.6.0 packages for Artix, Debian and Red Hat.
+# Build JDLite 1.7.0 packages for Artix, Debian and Red Hat.
 # The source archive comes from the current working tree. Output goes to dist/
 # by default; pass another output directory as the first argument.
 set -euo pipefail

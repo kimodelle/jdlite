@@ -8,7 +8,7 @@ multi-connection, resumable transfers.
 It is a real Qt application (PyQt6), so it uses the desktop palette — Breeze
 Dark on Plasma — needs no JVM, and starts in well under a second.
 
-Current release: **1.6.0**. Run `jdlite --version` (or `./install.sh --version`)
+Current release: **1.7.0**. Run `jdlite --version` (or `./install.sh --version`)
 to print the installed version.
 
 For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
@@ -18,7 +18,21 @@ For a short guide made for LLM agents, see [`docs/LLM.md`](docs/LLM.md).
 
 ![JDLite LinkGrabber](docs/linkgrabber.png)
 
-## Release notes — 1.6.0
+## Release notes — 1.7.0
+
+- **Toolbar layout.** The simultaneous downloads, speed limit and threads
+  selectors now sit between **Statistics** and **Clipboard**, each with its
+  icon and a small gap. In a narrow window the toolbar overflow button opens
+  the controls that do not fit in a second row, and the window keeps a 920 px
+  minimum width.
+- **Change download location in the agent API.** `change_download_location`
+  (alias `change_location`) moves unfinished links with their partial files,
+  pins the chosen folder and returns `moved`, `pending`, `unchanged`, `failed`
+  and `skipped` outcomes. Deferred move failures and abandoned moves go to the
+  failure log with code `location_move_failed`. `downloads_list` reports each
+  link's pinned `folder`.
+
+### 1.6.0
 
 - **Simultaneous downloads selector.** The main toolbar has a 1–16 simultaneous
   downloads selector next to the speed limit selector. It saves the setting
@@ -536,7 +550,7 @@ the whole set is removed, not just its first volume.
 Install it for the current user (menu entry, icon and `~/.local/bin/jdlite`):
 
 ```bash
-./install.sh              # install the current release, 1.6.0
+./install.sh              # install the current release, 1.7.0
 ./install.sh --version    # print the version that would be installed
 ./install.sh --uninstall  # remove the launcher, menu entry and app files
 ```
