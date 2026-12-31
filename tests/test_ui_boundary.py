@@ -27,7 +27,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent  # noqa: E402
 from PyQt6.QtGui import QContextMenuEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QLabel, QMenu, QTreeWidget  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel, QMenu, QToolButton, QTreeWidget  # noqa: E402
 
 from jdlite.accounts import AccountStore  # noqa: E402
 from jdlite.archive import rar_tool_installed  # noqa: E402
@@ -612,6 +612,83 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                 self.assertIn("1 connection", window.status_main.text())
                 self.assertNotIn("1 connections", window.status_main.text())
 
+    def _assert_toolbar_selectors(self, window):
+        """Check the three download selectors sit between Stats and Clipboard."""
+        toolbar = window.toolbar
+        pairs = [(action, toolbar.widgetForAction(action))
+                 for action in toolbar.actions()]
+        pairs = [(action, widget) for action, widget in pairs
+                 if widget is not None]
+        order = [widget for _action, widget in pairs]
+        stats_button = toolbar.widgetForAction(window.actions["stats"])
+        stats_index = order.index(stats_button)
+        clipboard_index = order.index(window.clipboard_button)
+        selectors = (window.concurrent_box, window.speed_box, window.threads_box)
+        containers = [selector.parentWidget() for selector in selectors]
+        indexes = []
+        for selector, container in zip(selectors, containers):
+            self.assertEqual(container.objectName(), "toolbar-selector")
+            self.assertIs(container.parentWidget(), toolbar)
+            layout = container.layout()
+            self.assertIsInstance(layout.itemAt(0).widget(), QLabel,
+                                  "a selector has no icon label before it")
+            self.assertIs(layout.itemAt(1).widget(), selector)
+            indexes.append(order.index(container))
+        self.assertEqual(indexes, sorted(indexes),
+                         "the selectors are out of order")
+        for index in indexes:
+            self.assertGreater(index, stats_index,
+                               "a selector is not between Statistics and Clipboard")
+            self.assertLess(index, clipboard_index,
+                            "a selector is not between Statistics and Clipboard")
+        # Small gaps follow Statistics and separate the selectors.
+        for index in (stats_index, indexes[0], indexes[1]):
+            gap = order[index + 1]
+            self.assertEqual(gap.objectName(), "toolbar-gap")
+            self.assertEqual(gap.width(), MainWindow.TOOLBAR_GAP,
+                             "the toolbar gap is not visible")
+        # A separator and Clipboard follow the threads selector, then Log.
+        self.assertTrue(pairs[indexes[2] + 1][0].isSeparator(),
+                        "no separator between the selectors and Clipboard")
+        self.assertIs(pairs[indexes[2] + 2][1], window.clipboard_button)
+        log_button = order[indexes[2] + 3]
+        self.assertIsInstance(log_button, QToolButton)
+        self.assertIs(log_button.defaultAction(), window.actions["log"])
+        self.assertEqual(indexes[2] + 3, len(order) - 1,
+                         "Log is not the last toolbar item")
+        return order
+
+    def _wait_visible(self, widget, timeout=2.0):
+        """Process events until *widget* shows or *timeout* seconds pass."""
+        deadline = time.monotonic() + timeout
+        while not widget.isVisible() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+        return widget.isVisible()
+
+    def _open_overflow_selectors(self, window):
+        """Open the toolbar overflow and return its extension button."""
+        extension = window.toolbar.findChild(QToolButton,
+                                             "qt_toolbar_ext_button")
+        self.assertIsNotNone(extension,
+                             "the toolbar has no overflow extension button")
+        self.assertTrue(extension.isVisible(),
+                        "the overflow extension button is hidden at 920 px")
+        selectors = (window.concurrent_box, window.speed_box, window.threads_box)
+        self.assertTrue(any(box.isVisible() for box in selectors),
+                        "no selector is visible at 920 px")
+        self.assertFalse(extension.isChecked())
+        extension.click()
+        for box in selectors:
+            self.assertTrue(
+                self._wait_visible(box),
+                "a selector is not reachable from the toolbar overflow "
+                "extension button")
+        self.assertEqual(window.width(), 920,
+                         "expanding the toolbar changed the window width")
+        return extension
+
     def test_simultaneous_downloads_selector_updates_the_limit(self):
         with (tempfile.TemporaryDirectory() as config_tmp,
               tempfile.TemporaryDirectory() as tmp):
@@ -621,17 +698,16 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                 self.assertTrue(box.isVisible(),
                                 "the simultaneous downloads selector is hidden")
                 self.assertTrue(window.speed_box.isVisible())
-                self.assertIs(box.parentWidget(), window.toolbar)
-                self.assertIs(window.speed_box.parentWidget(), window.toolbar)
-
-                # Only the speed icon label sits between the two selectors.
-                order = [window.toolbar.widgetForAction(action)
-                         for action in window.toolbar.actions()]
-                order = [widget for widget in order if widget is not None]
-                speed_index = order.index(window.speed_box)
-                self.assertEqual(order.index(box), speed_index - 2,
+                # The selectors sit between Statistics and Clipboard, with only
+                # a gap between the concurrent and speed selectors.
+                order = self._assert_toolbar_selectors(window)
+                self.assertIs(window.speed_box.parentWidget().parentWidget(),
+                              window.toolbar)
+                speed_index = order.index(window.speed_box.parentWidget())
+                self.assertEqual(order.index(box.parentWidget()), speed_index - 2,
                                  "the selector is not next to the speed selector")
-                self.assertIsInstance(order[speed_index - 1], QLabel)
+                self.assertEqual(order[speed_index - 1].objectName(),
+                                 "toolbar-gap")
 
                 self.assertEqual(box.minimum(), 1)
                 self.assertEqual(box.maximum(), 16)
@@ -673,14 +749,14 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                 box = window.threads_box
                 self.assertTrue(box.isVisible(),
                                 "the threads per download selector is hidden")
-                self.assertIs(box.parentWidget(), window.toolbar)
-                order = [window.toolbar.widgetForAction(action)
-                         for action in window.toolbar.actions()]
-                order = [widget for widget in order if widget is not None]
-                speed_index = order.index(window.speed_box)
-                self.assertEqual(order.index(box), speed_index + 2,
+                order = self._assert_toolbar_selectors(window)
+                container = box.parentWidget()
+                self.assertIs(container.parentWidget(), window.toolbar)
+                speed_index = order.index(window.speed_box.parentWidget())
+                self.assertEqual(order.index(container), speed_index + 2,
                                  "the selector is not next to the speed selector")
-                self.assertIsInstance(order[speed_index + 1], QLabel)
+                self.assertEqual(order[speed_index + 1].objectName(),
+                                 "toolbar-gap")
                 self.assertEqual(box.minimum(), 1)
                 self.assertEqual(box.maximum(), 99)
                 self.assertEqual(box.value(), 2,
@@ -713,13 +789,36 @@ class UiCompletionBoundaryTest(unittest.TestCase):
                 self.assertEqual(box.value(), 48,
                                  "the selector stayed stale after settings changed")
 
-                # Both selectors stay visible at the minimum window width.
+    def test_toolbar_selectors_stay_reachable_at_minimum_width(self):
+        with (tempfile.TemporaryDirectory() as config_tmp,
+              tempfile.TemporaryDirectory() as tmp):
+            config = Path(config_tmp) / "config"
+            with self._window(tmp, config, archive=False) as (window, manager):
+                self.assertEqual(window.minimumSize().width(), 920)
+                self.assertEqual(window.minimumSize().height(), 540)
+                self._assert_toolbar_selectors(window)
                 window.resize(920, 700)
                 self.app.processEvents()
-                self.assertTrue(window.speed_box.isVisible(),
-                                "the speed selector overflowed at 920 px")
-                self.assertTrue(box.isVisible(),
-                                "the threads selector overflowed at 920 px")
+                self.assertEqual(window.width(), 920,
+                                 "the window did not shrink to 920 px")
+                self.assertEqual(window.height(), 700)
+                # A saved 920x700 geometry must restore at the same size and
+                # still reach the overflowed selectors the same way.
+                window._save_ui()
+                extension = self._open_overflow_selectors(window)
+                with mock.patch("jdlite.config.config_dir", return_value=config):
+                    window.threads_box.setValue(7)
+                self.assertEqual(window.settings.chunks_per_file, 7)
+                self.assertEqual(manager.settings.chunks_per_file, 7)
+                extension.click()
+                self.app.processEvents()
+
+            with self._window(tmp, config, archive=False) as (window, _manager):
+                self.assertEqual(window.width(), 920,
+                                 "restoring 920x700 forced a wider window")
+                self.assertEqual(window.height(), 700)
+                self._assert_toolbar_selectors(window)
+                self._open_overflow_selectors(window)
 
     def test_auto_retry_button_toggles_and_queues_failed_downloads(self):
         with (tempfile.TemporaryDirectory() as config_tmp,

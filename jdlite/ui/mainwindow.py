@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStatusBar,
+    QStyle,
     QTabWidget,
     QToolBar,
     QToolButton,
@@ -99,6 +100,8 @@ def _ask_name(parent: QWidget, title: str, label: str, text: str) -> str | None:
 class MainWindow(QMainWindow):
     #: Background orphan sweep finished: (request, plan) on the UI thread.
     cleanErrorsPlanned = pyqtSignal(object, object)
+    #: Gap between the toolbar download selectors, in pixels.
+    TOOLBAR_GAP = 8
 
     def __init__(self, settings: Settings, accounts: AccountStore, stats: StatsTracker,
                  manager: DownloadManager, grabber: LinkGrabber, scheduler: Scheduler,
@@ -150,13 +153,15 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_TITLE} — Download Manager")
         self.setWindowIcon(app_icon())
         self.resize(1280, 820)
-        self.setMinimumSize(920, 540)
         self.setDockOptions(QMainWindow.DockOption.AnimatedDocks
                             | QMainWindow.DockOption.AllowTabbedDocks)
 
         self._build_actions()
         self._build_menus()
         self._build_toolbar()
+        # The toolbar overflows into its extension button when the window is
+        # narrower than the full toolbar, so keep the original minimum size.
+        self.setMinimumSize(920, 540)
         self._build_central()
         self._build_docks()
         self._build_statusbar()
@@ -300,55 +305,6 @@ class MainWindow(QMainWindow):
             toolbar.addAction(self._actions[key])
         toolbar.addSeparator()
 
-        # Keep the selectors before the expanding spacer so a narrow window
-        # puts the secondary action icons into the overflow menu first.
-        concurrent_label = QLabel()
-        concurrent_label.setPixmap(icon("download", self._colors["dim"], 32).pixmap(18, 18))
-        concurrent_label.setToolTip("Simultaneous downloads")
-        toolbar.addWidget(concurrent_label)
-        self.concurrent_box = QSpinBox()
-        self.concurrent_box.setRange(1, 16)
-        self.concurrent_box.setValue(int(self.settings.max_concurrent))
-        self.concurrent_box.setSuffix(" at once")
-        self.concurrent_box.setKeyboardTracking(False)
-        self.concurrent_box.setFixedWidth(
-            self.concurrent_box.fontMetrics().horizontalAdvance("16 at once") + 42)
-        self.concurrent_box.setToolTip("Simultaneous downloads (1-16)")
-        self.concurrent_box.setAccessibleName("Simultaneous downloads")
-        self.concurrent_box.valueChanged.connect(self._max_concurrent_changed)
-        toolbar.addWidget(self.concurrent_box)
-
-        limit_label = QLabel()
-        limit_label.setPixmap(icon("speed", self._colors["dim"], 32).pixmap(18, 18))
-        limit_label.setToolTip("Global download speed limit")
-        toolbar.addWidget(limit_label)
-        self.speed_box = QSpinBox()
-        self.speed_box.setRange(0, 1048576)
-        self.speed_box.setSingleStep(64)
-        self.speed_box.setSuffix(" KiB/s")
-        self.speed_box.setSpecialValueText("Unlimited")
-        self.speed_box.setValue(self.settings.speed_limit_kib)
-        self.speed_box.setKeyboardTracking(False)
-        self.speed_box.setFixedWidth(128)
-        self.speed_box.valueChanged.connect(self._speed_limit_changed)
-        toolbar.addWidget(self.speed_box)
-
-        threads_label = QLabel()
-        threads_label.setPixmap(icon("threads", self._colors["dim"], 32).pixmap(18, 18))
-        threads_label.setToolTip("Threads per download")
-        toolbar.addWidget(threads_label)
-        self.threads_box = QSpinBox()
-        self.threads_box.setRange(1, 99)
-        self.threads_box.setValue(int(self.settings.chunks_per_file))
-        self.threads_box.setSuffix(" threads")
-        self.threads_box.setKeyboardTracking(False)
-        self.threads_box.setFixedWidth(
-            self.threads_box.fontMetrics().horizontalAdvance("99 threads") + 42)
-        self.threads_box.setToolTip("Threads per download (1-99)")
-        self.threads_box.setAccessibleName("Threads per download")
-        self.threads_box.valueChanged.connect(self._threads_changed)
-        toolbar.addWidget(self.threads_box)
-
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
@@ -363,6 +319,51 @@ class MainWindow(QMainWindow):
             if isinstance(button, QToolButton):
                 button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
 
+        # The download selectors sit between Statistics and Clipboard, with a
+        # small gap between them and the Statistics button.  Each icon label
+        # and spin box share one widget so a wrapped toolbar row keeps them
+        # together.
+        self._add_toolbar_gap(toolbar)
+        self.concurrent_box = QSpinBox()
+        self.concurrent_box.setRange(1, 16)
+        self.concurrent_box.setValue(int(self.settings.max_concurrent))
+        self.concurrent_box.setSuffix(" at once")
+        self.concurrent_box.setKeyboardTracking(False)
+        self.concurrent_box.setFixedWidth(
+            self.concurrent_box.fontMetrics().horizontalAdvance("16 at once") + 42)
+        self.concurrent_box.setToolTip("Simultaneous downloads (1-16)")
+        self.concurrent_box.setAccessibleName("Simultaneous downloads")
+        self.concurrent_box.valueChanged.connect(self._max_concurrent_changed)
+        self._add_toolbar_selector(toolbar, "download", "Simultaneous downloads",
+                                   self.concurrent_box)
+
+        self._add_toolbar_gap(toolbar)
+        self.speed_box = QSpinBox()
+        self.speed_box.setRange(0, 1048576)
+        self.speed_box.setSingleStep(64)
+        self.speed_box.setSuffix(" KiB/s")
+        self.speed_box.setSpecialValueText("Unlimited")
+        self.speed_box.setValue(self.settings.speed_limit_kib)
+        self.speed_box.setKeyboardTracking(False)
+        self.speed_box.setFixedWidth(128)
+        self.speed_box.valueChanged.connect(self._speed_limit_changed)
+        self._add_toolbar_selector(toolbar, "speed",
+                                   "Global download speed limit", self.speed_box)
+
+        self._add_toolbar_gap(toolbar)
+        self.threads_box = QSpinBox()
+        self.threads_box.setRange(1, 99)
+        self.threads_box.setValue(int(self.settings.chunks_per_file))
+        self.threads_box.setSuffix(" threads")
+        self.threads_box.setKeyboardTracking(False)
+        self.threads_box.setFixedWidth(
+            self.threads_box.fontMetrics().horizontalAdvance("99 threads") + 42)
+        self.threads_box.setToolTip("Threads per download (1-99)")
+        self.threads_box.setAccessibleName("Threads per download")
+        self.threads_box.valueChanged.connect(self._threads_changed)
+        self._add_toolbar_selector(toolbar, "threads", "Threads per download",
+                                   self.threads_box)
+
         toolbar.addSeparator()
         self.clipboard_button = QToolButton()
         self.clipboard_button.setDefaultAction(self._actions["clipboard"])
@@ -374,6 +375,27 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(log_button)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
         self.toolbar = toolbar
+
+    def _add_toolbar_gap(self, toolbar: QToolBar) -> None:
+        gap = QWidget()
+        gap.setObjectName("toolbar-gap")
+        gap.setFixedWidth(self.TOOLBAR_GAP)
+        toolbar.addWidget(gap)
+
+    def _add_toolbar_selector(self, toolbar: QToolBar, icon_name: str,
+                              label_tip: str, box: QSpinBox) -> None:
+        container = QWidget()
+        container.setObjectName("toolbar-selector")
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(toolbar.style().pixelMetric(
+            QStyle.PixelMetric.PM_ToolBarItemSpacing, None, toolbar))
+        label = QLabel()
+        label.setPixmap(icon(icon_name, self._colors["dim"], 32).pixmap(18, 18))
+        label.setToolTip(label_tip)
+        layout.addWidget(label)
+        layout.addWidget(box)
+        toolbar.addWidget(container)
 
     # ------------------------------------------------------------------ central
     def _build_central(self) -> None:
